@@ -166,16 +166,58 @@ func (t Text) Validate() error {
 	return nil
 }
 
-type CursorPosition struct {
-	X float64 `json:"x"`
-	Y float64 `json:"y"`
-}
+type TouchButton string
 
-func (c CursorPosition) Validate() error {
-	for _, v := range []float64{c.X, c.Y} {
+const (
+	TouchLeft  TouchButton = "left"
+	TouchRight TouchButton = "right"
+)
+
+func validUnit(values ...float64) error {
+	for _, v := range values {
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
-			return fmt.Errorf("%w: cursor position must be between 0 and 1", ErrInvalidMessage)
+			return fmt.Errorf("%w: position must be between 0 and 1", ErrInvalidMessage)
 		}
 	}
 	return nil
+}
+
+type TouchTap struct {
+	X      float64     `json:"x"`
+	Y      float64     `json:"y"`
+	Button TouchButton `json:"button"`
+}
+
+func (t TouchTap) Validate() error {
+	if t.Button != TouchLeft && t.Button != TouchRight {
+		return fmt.Errorf("%w: unknown touch button %q", ErrInvalidMessage, t.Button)
+	}
+	return validUnit(t.X, t.Y)
+}
+
+type TouchDrag struct {
+	Phase Phase   `json:"phase"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+}
+
+func (d TouchDrag) Validate() error {
+	if !d.Phase.valid() {
+		return fmt.Errorf("%w: unknown drag phase %q", ErrInvalidMessage, d.Phase)
+	}
+	return validUnit(d.X, d.Y)
+}
+
+type TouchScroll struct {
+	X  float64 `json:"x"`
+	Y  float64 `json:"y"`
+	DX float64 `json:"dx"`
+	DY float64 `json:"dy"`
+}
+
+func (t TouchScroll) Validate() error {
+	if err := validUnit(t.X, t.Y); err != nil {
+		return err
+	}
+	return validDelta(t.DX, t.DY)
 }

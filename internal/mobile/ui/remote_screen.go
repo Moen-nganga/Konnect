@@ -8,13 +8,19 @@ import (
 	"image/jpeg"
 	"math"
 	"sync"
-	"sync/atomic"
 
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/layout"
-	"fyne.io/fyne/v2/widget"
+	"gioui.org/app"
+	"gioui.org/f32"
+	"gioui.org/io/event"
+	"gioui.org/io/key"
+	"gioui.org/io/pointer"
+	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
+	"gioui.org/unit"
+	"gioui.org/widget"
+	"gioui.org/widget/material"
 
 	"github.com/Moen-nganga/konnect/internal/mobile/client"
 	"github.com/Moen-nganga/konnect/internal/mobile/gestures"
@@ -22,129 +28,69 @@ import (
 )
 
 const (
-	minZoom    = 1.0
-	maxZoom    = 6.0
-	buttonZoom = 1.25
-	cursorW    = 14
-	cursorH    = 22
+	maxZoom       = 6.0
+	slopDp        = 10
+	wheelZoomRate = 0.002
 )
 
-type viewport struct {
-	image  *canvas.Image
-	cursor *canvas.Image
-	zoom   float64
-	cx     float64
-	cy     float64
-	aspect float64
-}
-
-func newViewport() *viewport {
-	img := canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 1, 1)))
-	img.FillMode = canvas.ImageFillStretch
-	img.ScaleMode = canvas.ImageScaleFastest
-
-	cur := canvas.NewImageFromImage(arrowImage())
-	cur.FillMode = canvas.ImageFillStretch
-	cur.ScaleMode = canvas.ImageScaleSmooth
-	cur.Hide()
-
-	return &viewport{image: img, cursor: cur, zoom: minZoom, cx: 0.5, cy: 0.5, aspect: 16.0 / 9.0}
-}
-
-func (v *viewport) Layout(_ []fyne.CanvasObject, size fyne.Size) {
-	viewW, viewH := float64(size.Width), float64(size.Height)
-	if viewW <= 0 || viewH <= 0 {
-		return
-	}
-
-	boxW, boxH := viewW*v.zoom, viewH*v.zoom
-	picW, picH := fitAspect(boxW, boxH, v.aspect)
-	picX, picY := (boxW-picW)/2, (boxH-picH)/2
-
-	curX := picX + v.cx*picW
-	curY := picY + v.cy*picH
-
-	offX := clampRange(viewW/2-curX, viewW-boxW, 0)
-	offY := clampRange(viewH/2-curY, viewH-boxH, 0)
-
-	v.image.Move(fyne.NewPos(float32(picX+offX), float32(picY+offY)))
-	v.image.Resize(fyne.NewSize(float32(picW), float32(picH)))
-	v.cursor.Move(fyne.NewPos(float32(curX+offX), float32(curY+offY)))
-	v.cursor.Resize(fyne.NewSize(cursorW, cursorH))
-}
-
-func (v *viewport) MinSize(_ []fyne.CanvasObject) fyne.Size {
-	return fyne.NewSize(100, 100)
-}
-
 type RemoteScreen struct {
-	client          *client.Client
-	onEnd           func(reason string)
-	vp              *viewport
-	view            *fyne.Container
-	pad             *gestures.Touchpad
-	keyboard        *Keyboard
-	status          *widget.Label
-	content         fyne.CanvasObject
-	latestFrame     atomic.Pointer[image.Image]
-	frameScheduled  atomic.Bool
-	latestCursor    atomic.Pointer[protocol.CursorPosition]
-	cursorScheduled atomic.Bool
-	stopped         atomic.Bool
-	quit            chan struct{}
-	once            sync.Once
+	win    *app.Window
+	th     *material.Theme
+	client *client.Client
+
+	keyboard    *Keyboard
+	keyboardBtn widget.Clickable
+	endBtn      widget.Clickable
+	touchTag    int
+	rec         *gestures.Recognizer
+
+	mu        sync.Mutex
+	pending   image.Image
+	notice    string
+	ended     bool
+	endReason string
+
+	imgOp  paint.ImageOp
+	imgW   int
+	imgH   int
+	hasImg bool
+
+	zoom     float32
+	ox       float32
+	oy       float32
+	areaW    float32
+	areaH    float32
+	dragging bool
 }
 
-func NewRemoteScreen(win fyne.Window, c *client.Client, onEnd func(reason string)) *RemoteScreen {
+func NewRemoteScreen(win *app.Window, th *material.Theme, c *client.Client) *RemoteScreen {
 	r := &RemoteScreen{
+		win:    win,
+		th:     th,
 		client: c,
-		onEnd:  onEnd,
-		quit:   make(chan struct{}),
-		vp:     newViewport(),
+		zoom:   1,
 	}
-	r.view = container.New(r.vp, r.vp.image, r.vp.cursor)
-
-	r.pad = gestures.New(c.Post)
-	r.pad.SetZoomHandler(r.zoomBy)
-	r.keyboard = NewKeyboard(win.Canvas(), c.Post)
-
-	r.status = widget.NewLabel("")
-	r.status.Truncation = fyne.TextTruncateEllipsis
-
-	keyboardBtn := widget.NewButton("Keyboard", func() { r.keyboard.Toggle() })
-	dragCheck := widget.NewCheck("Drag", func(on bool) { r.pad.SetDragMode(on) })
-	zoomOut := widget.NewButton("-", func() { r.zoomBy(1 / buttonZoom) })
-	zoomIn := widget.NewButton("+", func() { r.zoomBy(buttonZoom) })
-	endBtn := widget.NewButton("End", func() { go r.client.End() })
-
-	toolbar := container.NewHBox(keyboardBtn, dragCheck, zoomOut, zoomIn, layout.NewSpacer(), r.status, endBtn)
-	stack := container.NewStack(canvas.NewRectangle(color.Black), r.view, r.pad)
-
-	r.content = container.NewBorder(toolbar, r.keyboard.Bar(), nil, nil, stack)
+	r.keyboard = NewKeyboard(th, c.Post)
 	return r
 }
 
-func (r *RemoteScreen) Content() fyne.CanvasObject {
-	return r.content
-}
-
 func (r *RemoteScreen) Start() {
-	go r.frameLoop()
+	go r.pump()
 	go r.watch()
 }
 
-func (r *RemoteScreen) zoomBy(factor float64) {
-	r.vp.zoom = clampRange(r.vp.zoom*factor, minZoom, maxZoom)
-	r.relayout()
+func (r *RemoteScreen) Close() {
+	go r.client.End()
 }
 
-func (r *RemoteScreen) relayout() {
-	r.vp.Layout(nil, r.view.Size())
+func (r *RemoteScreen) Ended() (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.endReason, r.ended
 }
 
-func (r *RemoteScreen) frameLoop() {
+func (r *RemoteScreen) pump() {
 	frames := r.client.Frames()
-	cursors := r.client.Cursors()
 	notices := r.client.Notices()
 	done := r.client.Done()
 
@@ -152,160 +98,293 @@ func (r *RemoteScreen) frameLoop() {
 		select {
 		case <-done:
 			return
-		case <-r.quit:
-			return
 		case frame := <-frames:
-			r.handleFrame(frame)
-		case pos := <-cursors:
-			r.showCursor(pos)
-		case msg := <-notices:
-			fyne.Do(func() { r.status.SetText(msg) })
-		}
-	}
-}
-
-func (r *RemoteScreen) handleFrame(frame protocol.Frame) {
-	if frame.Format != protocol.FrameJPEG {
-		return
-	}
-	img, err := jpeg.Decode(bytes.NewReader(frame.Data))
-	if err != nil {
-		return
-	}
-	r.showFrame(img)
-}
-
-func (r *RemoteScreen) showFrame(img image.Image) {
-	r.latestFrame.Store(&img)
-	if !r.frameScheduled.CompareAndSwap(false, true) {
-		return
-	}
-	fyne.Do(func() {
-		r.frameScheduled.Store(false)
-		if r.stopped.Load() {
-			return
-		}
-		p := r.latestFrame.Load()
-		if p == nil {
-			return
-		}
-		bounds := (*p).Bounds()
-		if bounds.Dy() > 0 {
-			aspect := float64(bounds.Dx()) / float64(bounds.Dy())
-			if aspect != r.vp.aspect {
-				r.vp.aspect = aspect
-				r.relayout()
+			if frame.Format != protocol.FrameJPEG {
+				continue
 			}
+			img, err := jpeg.Decode(bytes.NewReader(frame.Data))
+			if err != nil {
+				continue
+			}
+			r.mu.Lock()
+			r.pending = img
+			r.mu.Unlock()
+			r.win.Invalidate()
+		case msg := <-notices:
+			r.mu.Lock()
+			r.notice = msg
+			r.mu.Unlock()
+			r.win.Invalidate()
 		}
-		r.vp.image.Image = *p
-		r.vp.image.Refresh()
-	})
-}
-
-func (r *RemoteScreen) showCursor(pos protocol.CursorPosition) {
-	r.latestCursor.Store(&pos)
-	if !r.cursorScheduled.CompareAndSwap(false, true) {
-		return
 	}
-	fyne.Do(func() {
-		r.cursorScheduled.Store(false)
-		if r.stopped.Load() {
-			return
-		}
-		p := r.latestCursor.Load()
-		if p == nil {
-			return
-		}
-		r.vp.cx, r.vp.cy = p.X, p.Y
-		if !r.vp.cursor.Visible() {
-			r.vp.cursor.Show()
-		}
-		r.relayout()
-	})
 }
 
 func (r *RemoteScreen) watch() {
-	select {
-	case <-r.client.Done():
-	case <-r.quit:
-		return
-	}
+	<-r.client.Done()
 
 	reason := "Session ended."
 	if err := r.client.Err(); err != nil && !errors.Is(err, client.ErrEnded) {
 		reason = "Disconnected: " + err.Error()
 	}
-	r.finish(reason)
+
+	r.mu.Lock()
+	r.ended = true
+	r.endReason = reason
+	r.mu.Unlock()
+	r.win.Invalidate()
 }
 
-func (r *RemoteScreen) finish(reason string) {
-	r.once.Do(func() {
-		r.stopped.Store(true)
-		close(r.quit)
-		r.pad.Close()
-		fyne.Do(func() {
-			r.keyboard.Hide()
-			r.onEnd(reason)
-		})
+func (r *RemoteScreen) Layout(gtx layout.Context) layout.Dimensions {
+	if r.rec == nil {
+		r.rec = gestures.New(r, float32(gtx.Dp(unit.Dp(slopDp))))
+	}
+	if r.keyboardBtn.Clicked(gtx) {
+		r.keyboard.Toggle(gtx)
+	}
+	if r.endBtn.Clicked(gtx) {
+		go r.client.End()
+	}
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(r.layoutToolbar),
+		layout.Flexed(1, r.layoutTouch),
+		layout.Rigid(r.keyboard.Layout),
+	)
+}
+
+func (r *RemoteScreen) layoutToolbar(gtx layout.Context) layout.Dimensions {
+	r.mu.Lock()
+	notice := r.notice
+	r.mu.Unlock()
+
+	return layout.UniformInset(unit.Dp(4)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(material.Button(r.th, &r.keyboardBtn, "Keyboard").Layout),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, material.Body2(r.th, notice).Layout)
+			}),
+			layout.Rigid(material.Button(r.th, &r.endBtn, "End").Layout),
+		)
 	})
 }
 
-func fitAspect(boxW, boxH, aspect float64) (float64, float64) {
-	if aspect <= 0 || boxH <= 0 {
-		return boxW, boxH
-	}
-	if boxW/boxH > aspect {
-		return boxH * aspect, boxH
-	}
-	return boxW, boxW / aspect
+func (r *RemoteScreen) layoutTouch(gtx layout.Context) layout.Dimensions {
+	size := gtx.Constraints.Max
+	r.areaW, r.areaH = float32(size.X), float32(size.Y)
+
+	area := clip.Rect{Max: size}.Push(gtx.Ops)
+	paint.Fill(gtx.Ops, color.NRGBA{A: 255})
+	event.Op(gtx.Ops, &r.touchTag)
+
+	r.handlePointers(gtx)
+	r.uploadFrame()
+	r.clampView()
+	r.drawFrame(gtx)
+	area.Pop()
+
+	return layout.Dimensions{Size: size}
 }
 
-func clampRange(v, lo, hi float64) float64 {
-	if lo > hi {
-		lo, hi = hi, lo
+func (r *RemoteScreen) handlePointers(gtx layout.Context) {
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target:  &r.touchTag,
+			Kinds:   pointer.Press | pointer.Drag | pointer.Release | pointer.Cancel | pointer.Scroll,
+			ScrollY: pointer.ScrollRange{Min: -1000, Max: 1000},
+		})
+		if !ok {
+			return
+		}
+		pe, ok := ev.(pointer.Event)
+		if !ok {
+			continue
+		}
+		r.dispatch(pe)
 	}
-	return math.Max(lo, math.Min(hi, v))
 }
 
-func arrowImage() image.Image {
-	const scale = 3
-	points := [][2]float64{{0, 0}, {0, 16}, {4, 12}, {7, 18}, {9, 17}, {6, 11}, {11, 11}}
-	w, h := 12*scale, 19*scale
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-
-	inside := func(x, y int) bool {
-		if x < 0 || y < 0 || x >= w || y >= h {
-			return false
-		}
-		return pointInPolygon((float64(x)+0.5)/scale, (float64(y)+0.5)/scale, points)
+func (r *RemoteScreen) dispatch(pe pointer.Event) {
+	ge := gestures.Event{
+		ID: int(pe.PointerID),
+		X:  pe.Position.X,
+		Y:  pe.Position.Y,
+		At: pe.Time,
 	}
 
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			if !inside(x, y) {
-				continue
-			}
-			edge := !inside(x-2, y) || !inside(x+2, y) || !inside(x, y-2) || !inside(x, y+2)
-			if edge {
-				img.SetNRGBA(x, y, color.NRGBA{A: 255})
-			} else {
-				img.SetNRGBA(x, y, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
-			}
+	switch pe.Kind {
+	case pointer.Press:
+		ge.Kind = gestures.Press
+		r.rec.Process(ge)
+	case pointer.Drag:
+		ge.Kind = gestures.Move
+		r.rec.Process(ge)
+	case pointer.Release:
+		ge.Kind = gestures.Release
+		r.rec.Process(ge)
+	case pointer.Cancel:
+		ge.Kind = gestures.Cancel
+		r.rec.Process(ge)
+	case pointer.Scroll:
+		if pe.Modifiers.Contain(key.ModCtrl) {
+			factor := float32(math.Exp(float64(-pe.Scroll.Y) * wheelZoomRate))
+			r.Zoom(pe.Position.X, pe.Position.Y, factor)
+			return
 		}
+		r.Scroll(pe.Position.X, pe.Position.Y, 0, -pe.Scroll.Y)
 	}
-	return img
 }
 
-func pointInPolygon(x, y float64, poly [][2]float64) bool {
-	in := false
-	j := len(poly) - 1
-	for i := range poly {
-		xi, yi := poly[i][0], poly[i][1]
-		xj, yj := poly[j][0], poly[j][1]
-		if (yi > y) != (yj > y) && x < (xj-xi)*(y-yi)/(yj-yi)+xi {
-			in = !in
-		}
-		j = i
+func (r *RemoteScreen) uploadFrame() {
+	r.mu.Lock()
+	img := r.pending
+	r.pending = nil
+	r.mu.Unlock()
+
+	if img == nil {
+		return
 	}
-	return in
+	bounds := img.Bounds()
+	if bounds.Dx() == 0 || bounds.Dy() == 0 {
+		return
+	}
+	r.imgOp = paint.NewImageOp(img)
+	r.imgW, r.imgH = bounds.Dx(), bounds.Dy()
+	r.hasImg = true
+}
+
+func (r *RemoteScreen) drawFrame(gtx layout.Context) {
+	if !r.hasImg {
+		return
+	}
+	s := r.scale()
+	aff := f32.Affine2D{}.Scale(f32.Point{}, f32.Pt(s, s)).Offset(f32.Pt(r.ox, r.oy))
+
+	transform := op.Affine(aff).Push(gtx.Ops)
+	frame := clip.Rect{Max: image.Pt(r.imgW, r.imgH)}.Push(gtx.Ops)
+	r.imgOp.Add(gtx.Ops)
+	paint.PaintOp{}.Add(gtx.Ops)
+	frame.Pop()
+	transform.Pop()
+}
+
+func (r *RemoteScreen) scale() float32 {
+	if !r.hasImg || r.imgW == 0 || r.imgH == 0 {
+		return 1
+	}
+	fit := min(r.areaW/float32(r.imgW), r.areaH/float32(r.imgH))
+	return fit * r.zoom
+}
+
+func (r *RemoteScreen) clampView() {
+	if !r.hasImg {
+		return
+	}
+	s := r.scale()
+	r.ox = clampAxis(r.ox, float32(r.imgW)*s, r.areaW)
+	r.oy = clampAxis(r.oy, float32(r.imgH)*s, r.areaH)
+}
+
+func clampAxis(offset, content, view float32) float32 {
+	if content <= view {
+		return (view - content) / 2
+	}
+	return max(view-content, min(0, offset))
+}
+
+func (r *RemoteScreen) fraction(x, y float32, clampToEdge bool) (float64, float64, bool) {
+	if !r.hasImg {
+		return 0, 0, false
+	}
+	s := r.scale()
+	fx := (x - r.ox) / (float32(r.imgW) * s)
+	fy := (y - r.oy) / (float32(r.imgH) * s)
+
+	if clampToEdge {
+		return float64(min(max(fx, 0), 1)), float64(min(max(fy, 0), 1)), true
+	}
+	if fx < 0 || fx > 1 || fy < 0 || fy > 1 {
+		return 0, 0, false
+	}
+	return float64(fx), float64(fy), true
+}
+
+func (r *RemoteScreen) Tap(x, y float32, right bool) {
+	fx, fy, ok := r.fraction(x, y, false)
+	if !ok {
+		return
+	}
+	button := protocol.TouchLeft
+	if right {
+		button = protocol.TouchRight
+	}
+	r.client.Post(protocol.TypeTouchTap, protocol.TouchTap{X: fx, Y: fy, Button: button})
+}
+
+func (r *RemoteScreen) DragStart(x, y float32) {
+	fx, fy, ok := r.fraction(x, y, true)
+	if !ok {
+		return
+	}
+	r.dragging = true
+	r.client.Post(protocol.TypeTouchDrag, protocol.TouchDrag{Phase: protocol.PhaseStart, X: fx, Y: fy})
+}
+
+func (r *RemoteScreen) DragMove(x, y float32) {
+	if !r.dragging {
+		return
+	}
+	fx, fy, ok := r.fraction(x, y, true)
+	if !ok {
+		return
+	}
+	r.client.Post(protocol.TypeTouchDrag, protocol.TouchDrag{Phase: protocol.PhaseMove, X: fx, Y: fy})
+}
+
+func (r *RemoteScreen) DragEnd(x, y float32) {
+	if !r.dragging {
+		return
+	}
+	r.dragging = false
+	fx, fy, ok := r.fraction(x, y, true)
+	if !ok {
+		return
+	}
+	r.client.Post(protocol.TypeTouchDrag, protocol.TouchDrag{Phase: protocol.PhaseEnd, X: fx, Y: fy})
+}
+
+func (r *RemoteScreen) Scroll(x, y, dx, dy float32) {
+	fx, fy, ok := r.fraction(x, y, true)
+	if !ok {
+		return
+	}
+	s := r.scale()
+	w, h := float32(r.imgW)*s, float32(r.imgH)*s
+	if w <= 0 || h <= 0 {
+		return
+	}
+	r.client.Post(protocol.TypeTouchScroll, protocol.TouchScroll{
+		X:  fx,
+		Y:  fy,
+		DX: clampDelta(float64(dx / w)),
+		DY: clampDelta(float64(dy / h)),
+	})
+}
+
+func (r *RemoteScreen) Zoom(cx, cy, factor float32) {
+	newZoom := min(max(r.zoom*factor, 1), maxZoom)
+	f := newZoom / r.zoom
+	r.zoom = newZoom
+	r.ox = cx - (cx-r.ox)*f
+	r.oy = cy - (cy-r.oy)*f
+	r.clampView()
+}
+
+func (r *RemoteScreen) Pan(dx, dy float32) {
+	r.ox += dx
+	r.oy += dy
+	r.clampView()
+}
+
+func clampDelta(v float64) float64 {
+	return math.Max(-1, math.Min(1, v))
 }

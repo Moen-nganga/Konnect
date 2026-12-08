@@ -60,7 +60,6 @@ type Client struct {
 	outbox       chan outbound
 	frames       chan protocol.Frame
 	notices      chan string
-	cursors      chan protocol.CursorPosition
 	done         chan struct{}
 	once         sync.Once
 	errMu        sync.Mutex
@@ -194,7 +193,6 @@ func newClient(conn transport.Conn, ack protocol.HelloAck) *Client {
 		outbox:       make(chan outbound, outboxSize),
 		frames:       make(chan protocol.Frame, 1),
 		notices:      make(chan string, noticeBuffer),
-		cursors:      make(chan protocol.CursorPosition, 1),
 		done:         make(chan struct{}),
 		ScreenWidth:  ack.ScreenWidth,
 		ScreenHeight: ack.ScreenHeight,
@@ -305,11 +303,6 @@ func (c *Client) readLoop() {
 			if err := env.Decode(&frame); err == nil {
 				c.pushFrame(frame)
 			}
-		case protocol.TypeCursor:
-			var pos protocol.CursorPosition
-			if err := env.Decode(&pos); err == nil {
-				c.pushCursor(pos)
-			}
 		case protocol.TypeError:
 			var payload protocol.ErrorPayload
 			if err := env.Decode(&payload); err == nil {
@@ -338,24 +331,6 @@ func (c *Client) pushFrame(frame protocol.Frame) {
 func (c *Client) pushNotice(msg string) {
 	select {
 	case c.notices <- msg:
-	default:
-	}
-}
-
-func (c *Client) Cursors() <-chan protocol.CursorPosition { return c.cursors }
-
-func (c *Client) pushCursor(pos protocol.CursorPosition) {
-	select {
-	case c.cursors <- pos:
-		return
-	default:
-	}
-	select {
-	case <-c.cursors:
-	default:
-	}
-	select {
-	case c.cursors <- pos:
 	default:
 	}
 }

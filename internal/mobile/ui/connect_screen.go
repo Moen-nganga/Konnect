@@ -3,144 +3,103 @@ package ui
 import (
 	"context"
 	"errors"
+	"image/color"
 	"strings"
+	"sync"
 	"time"
 
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/widget"
+	"gioui.org/app"
+	"gioui.org/layout"
+	"gioui.org/unit"
+	"gioui.org/widget"
+	"gioui.org/widget/material"
 
 	"github.com/Moen-nganga/konnect/internal/mobile/client"
 )
 
 const (
-	prefServer   = "server"
-	prefToken    = "token"
-	prefAgent    = "agent_id"
-	prefDevice   = "device_id"
 	deviceName   = "phone"
 	connectLimit = 20 * time.Second
 )
 
 type ConnectScreen struct {
-	prefs       fyne.Preferences
-	onConnected func(*client.Client)
-	server      *widget.Entry
-	code        *widget.Entry
-	status      *widget.Label
-	pairBtn     *widget.Button
-	connectBtn  *widget.Button
-	forgetBtn   *widget.Button
-	content     fyne.CanvasObject
+	win     *app.Window
+	th      *material.Theme
+	dataDir string
+
+	server     widget.Editor
+	code       widget.Editor
+	pairBtn    widget.Clickable
+	connectBtn widget.Clickable
+	forgetBtn  widget.Clickable
+
+	mu       sync.Mutex
+	status   string
+	busy     bool
+	hasSaved bool
+	saved    client.Credentials
+	ready    *client.Client
 }
 
-func NewConnectScreen(prefs fyne.Preferences, onConnected func(*client.Client)) *ConnectScreen {
-	s := &ConnectScreen{prefs: prefs, onConnected: onConnected}
+func NewConnectScreen(win *app.Window, th *material.Theme, dataDir string) *ConnectScreen {
+	s := &ConnectScreen{win: win, th: th, dataDir: dataDir}
+	s.server.SingleLine = true
+	s.code.SingleLine = true
 
-	s.server = widget.NewEntry()
-	s.server.SetPlaceHolder("192.168.1.10:8080")
-	s.server.SetText(prefs.String(prefServer))
-
-	s.code = widget.NewEntry()
-	s.code.SetPlaceHolder("Pairing code, e.g. K7MQ-X2PA")
-
-	s.status = widget.NewLabel("")
-	s.status.Wrapping = fyne.TextWrapWord
-
-	s.pairBtn = widget.NewButton("Pair and connect", s.pair)
-	s.pairBtn.Importance = widget.HighImportance
-	s.connectBtn = widget.NewButton("Connect to saved PC", s.connectSaved)
-	s.forgetBtn = widget.NewButton("Forget this PC", s.forget)
-	s.refreshSaved()
-
-	title := widget.NewLabelWithStyle("Konnect", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
-	form := container.NewVBox(
-		title,
-		widget.NewLabel("Server address"),
-		s.server,
-		widget.NewLabel("Pairing code"),
-		s.code,
-		s.pairBtn,
-		widget.NewSeparator(),
-		s.connectBtn,
-		s.forgetBtn,
-		s.status,
-	)
-	s.content = container.NewVScroll(container.NewPadded(form))
+	if creds, err := client.LoadCredentials(dataDir); err == nil {
+		s.saved = creds
+		s.hasSaved = true
+		s.server.SetText(creds.Server)
+	}
 	return s
 }
 
-func (s *ConnectScreen) Content() fyne.CanvasObject {
-	return s.content
-}
-
 func (s *ConnectScreen) SetStatus(msg string) {
-	s.status.SetText(msg)
+	s.mu.Lock()
+	s.status = msg
+	s.mu.Unlock()
 }
 
-func (s *ConnectScreen) hasSaved() bool {
-	return s.prefs.String(prefToken) != "" && s.prefs.String(prefServer) != ""
+func (s *ConnectScreen) TakeClient() *client.Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.ready
+	s.ready = nil
+	return c
 }
 
-func (s *ConnectScreen) refreshSaved() {
-	if s.hasSaved() {
-		s.connectBtn.Show()
-		s.forgetBtn.Show()
-		return
-	}
-	s.connectBtn.Hide()
-	s.forgetBtn.Hide()
+func (s *ConnectScreen) snapshot() (string, bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status, s.busy, s.hasSaved
 }
 
-func (s *ConnectScreen) setBusy(busy bool) {
-	if busy {
-		s.pairBtn.Disable()
-		s.connectBtn.Disable()
-		s.forgetBtn.Disable()
-		return
-	}
-	s.pairBtn.Enable()
-	s.connectBtn.Enable()
-	s.forgetBtn.Enable()
+func (s *ConnectScreen) update(fn func()) {
+	s.mu.Lock()
+	fn()
+	s.mu.Unlock()
+	s.win.Invalidate()
 }
 
 func (s *ConnectScreen) fail(msg string) {
-	fyne.Do(func() {
-		s.setBusy(false)
-		s.refreshSaved()
-		s.status.SetText(msg)
+	s.update(func() {
+		s.busy = false
+		s.status = msg
 	})
 }
 
-func (s *ConnectScreen) save(creds client.Credentials) {
-	s.prefs.SetString(prefServer, creds.Server)
-	s.prefs.SetString(prefToken, creds.Token)
-	s.prefs.SetString(prefAgent, creds.AgentID)
-	s.prefs.SetString(prefDevice, creds.DeviceID)
-}
-
-func (s *ConnectScreen) clearSaved() {
-	s.prefs.RemoveValue(prefToken)
-	s.prefs.RemoveValue(prefAgent)
-	s.prefs.RemoveValue(prefDevice)
-}
-
-func (s *ConnectScreen) forget() {
-	s.clearSaved()
-	s.refreshSaved()
-	s.status.SetText("Forgotten. Pair again with a new code.")
-}
-
 func (s *ConnectScreen) pair() {
-	server := strings.TrimSpace(s.server.Text)
-	code := strings.TrimSpace(s.code.Text)
+	server := strings.TrimSpace(s.server.Text())
+	code := strings.TrimSpace(s.code.Text())
 	if server == "" || code == "" {
-		s.status.SetText("Enter the server address and the pairing code.")
+		s.SetStatus("Enter the server address and the pairing code.")
 		return
 	}
 
-	s.setBusy(true)
-	s.status.SetText("Pairing...")
+	s.update(func() {
+		s.busy = true
+		s.status = "Pairing..."
+	})
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), connectLimit)
@@ -151,24 +110,22 @@ func (s *ConnectScreen) pair() {
 			s.fail(err.Error())
 			return
 		}
-		fyne.Do(func() {
-			s.save(creds)
-			s.code.SetText("")
-			s.status.SetText("Paired. Connecting...")
+		_ = client.SaveCredentials(s.dataDir, creds)
+		s.update(func() {
+			s.saved = creds
+			s.hasSaved = true
+			s.status = "Paired. Connecting..."
 		})
 		s.open(ctx, creds)
 	}()
 }
 
 func (s *ConnectScreen) connectSaved() {
-	creds := client.Credentials{
-		Server:   s.prefs.String(prefServer),
-		Token:    s.prefs.String(prefToken),
-		AgentID:  s.prefs.String(prefAgent),
-		DeviceID: s.prefs.String(prefDevice),
-	}
-	s.setBusy(true)
-	s.status.SetText("Connecting...")
+	s.mu.Lock()
+	creds := s.saved
+	s.busy = true
+	s.status = "Connecting..."
+	s.mu.Unlock()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), connectLimit)
@@ -181,17 +138,90 @@ func (s *ConnectScreen) open(ctx context.Context, creds client.Credentials) {
 	c, err := client.Connect(ctx, creds, deviceName)
 	if err != nil {
 		if errors.Is(err, client.ErrUnauthorized) {
-			fyne.Do(s.clearSaved)
-			s.fail("This phone is no longer paired. Enter a new pairing code.")
+			_ = client.ClearCredentials(s.dataDir)
+			s.update(func() {
+				s.hasSaved = false
+				s.busy = false
+				s.status = "This phone is no longer paired. Enter a new pairing code."
+			})
 			return
 		}
 		s.fail(err.Error())
 		return
 	}
 
-	fyne.Do(func() {
-		s.setBusy(false)
-		s.status.SetText("")
-		s.onConnected(c)
+	s.update(func() {
+		s.busy = false
+		s.status = ""
+		s.ready = c
 	})
+}
+
+func (s *ConnectScreen) forget() {
+	_ = client.ClearCredentials(s.dataDir)
+	s.update(func() {
+		s.hasSaved = false
+		s.status = "Forgotten. Pair again with a new code."
+	})
+}
+
+func (s *ConnectScreen) Layout(gtx layout.Context) layout.Dimensions {
+	pairClicked := s.pairBtn.Clicked(gtx)
+	connectClicked := s.connectBtn.Clicked(gtx)
+	forgetClicked := s.forgetBtn.Clicked(gtx)
+
+	status, busy, hasSaved := s.snapshot()
+	if !busy {
+		switch {
+		case pairClicked:
+			s.pair()
+		case connectClicked && hasSaved:
+			s.connectSaved()
+		case forgetClicked && hasSaved:
+			s.forget()
+		}
+	}
+
+	gap := layout.Spacer{Height: unit.Dp(10)}.Layout
+
+	children := []layout.FlexChild{
+		layout.Rigid(material.H5(s.th, "Konnect").Layout),
+		layout.Rigid(gap),
+		layout.Rigid(material.Body2(s.th, "Server address").Layout),
+		layout.Rigid(s.editorBox(&s.server, "192.168.1.10:8080")),
+		layout.Rigid(gap),
+		layout.Rigid(material.Body2(s.th, "Pairing code").Layout),
+		layout.Rigid(s.editorBox(&s.code, "K7MQ-X2PA")),
+		layout.Rigid(gap),
+		layout.Rigid(material.Button(s.th, &s.pairBtn, "Pair and connect").Layout),
+	}
+	if hasSaved {
+		children = append(children,
+			layout.Rigid(gap),
+			layout.Rigid(material.Button(s.th, &s.connectBtn, "Connect to saved PC").Layout),
+			layout.Rigid(gap),
+			layout.Rigid(material.Button(s.th, &s.forgetBtn, "Forget this PC").Layout),
+		)
+	}
+	children = append(children,
+		layout.Rigid(gap),
+		layout.Rigid(material.Body1(s.th, status).Layout),
+	)
+
+	return layout.UniformInset(unit.Dp(16)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+	})
+}
+
+func (s *ConnectScreen) editorBox(ed *widget.Editor, hint string) layout.Widget {
+	return func(gtx layout.Context) layout.Dimensions {
+		border := widget.Border{
+			Color:        color.NRGBA{R: 120, G: 120, B: 120, A: 255},
+			CornerRadius: unit.Dp(4),
+			Width:        unit.Dp(1),
+		}
+		return border.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.UniformInset(unit.Dp(8)).Layout(gtx, material.Editor(s.th, ed, hint).Layout)
+		})
+	}
 }

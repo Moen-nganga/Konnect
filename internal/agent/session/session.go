@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,11 +21,6 @@ const (
 	frameBuffer              = 2
 )
 
-const (
-	cursorInterval = 16 * time.Millisecond
-	cursorEpsilon  = 0.0002
-)
-
 var (
 	ErrBusy         = errors.New("session: another device is already connected")
 	ErrUnauthorized = errors.New("session: unauthorized")
@@ -41,7 +35,6 @@ type Capturer interface {
 type Injector interface {
 	Handle(env protocol.Envelope) error
 	Release() error
-	CursorPosition() (float64, float64)
 }
 
 type Config struct {
@@ -266,13 +259,6 @@ func (m *Manager) run(ctx context.Context, conn transport.Conn, wantsFrames bool
 			defer cancel()
 			m.frameLoop(ctx, send)
 		}()
-
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer cancel()
-			m.cursorLoop(ctx, send)
-		}()
 	}
 
 	ended, err := m.readLoop(ctx, conn, send)
@@ -293,28 +279,6 @@ func (m *Manager) heartbeatLoop(ctx context.Context, send sendFunc) {
 			if err := send(protocol.TypeHeartbeat, protocol.Heartbeat{Timestamp: time.Now().UnixMilli()}); err != nil {
 				return
 			}
-		}
-	}
-}
-
-func (m *Manager) cursorLoop(ctx context.Context, send sendFunc) {
-	ticker := time.NewTicker(cursorInterval)
-	defer ticker.Stop()
-
-	lastX, lastY := -1.0, -1.0
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			x, y := m.injector.CursorPosition()
-			if math.Abs(x-lastX) < cursorEpsilon && math.Abs(y-lastY) < cursorEpsilon {
-				continue
-			}
-			if err := send(protocol.TypeCursor, protocol.CursorPosition{X: x, Y: y}); err != nil {
-				return
-			}
-			lastX, lastY = x, y
 		}
 	}
 }
@@ -386,7 +350,10 @@ func isInput(t protocol.MessageType) bool {
 		protocol.TypePinch,
 		protocol.TypeSwipe,
 		protocol.TypeKey,
-		protocol.TypeText:
+		protocol.TypeText,
+		protocol.TypeTouchTap,
+		protocol.TypeTouchDrag,
+		protocol.TypeTouchScroll:
 		return true
 	}
 	return false

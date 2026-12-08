@@ -1,217 +1,257 @@
 package gestures
 
 import (
-	"image/color"
 	"math"
-	"sync"
 	"time"
-
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/widget"
-
-	"github.com/Moen-nganga/konnect/internal/protocol"
-)
-
-type Emit func(t protocol.MessageType, payload any)
-
-type zone int
-
-const (
-	zoneMove zone = iota
-	zoneScroll
-	zoneZoom
 )
 
 const (
-	flushInterval         = 8 * time.Millisecond
-	stripSize     float32 = 56
-	minPadSize    float32 = 120
-	wheelDivisor          = 400.0
-	zoomGain              = 2.0
+	longPress       = 450 * time.Millisecond
+	doubleTapWindow = 350 * time.Millisecond
+	twoFingerTapMax = 300 * time.Millisecond
 )
 
-type Touchpad struct {
-	widget.BaseWidget
-	emit      Emit
-	stop      chan struct{}
-	closeOnce sync.Once
-	onZoom    func(factor float64)
+type Kind int
 
-	mu         sync.Mutex
-	dragMode   bool
-	dragging   bool
-	dragActive bool
-	zone       zone
-	moveDX     float64
-	moveDY     float64
-	scrollDX   float64
-	scrollDY   float64
+const (
+	Press Kind = iota
+	Move
+	Release
+	Cancel
+)
+
+type Event struct {
+	ID   int
+	Kind Kind
+	X    float32
+	Y    float32
+	At   time.Duration
 }
 
-func New(emit Emit) *Touchpad {
-	t := &Touchpad{
-		emit: emit,
-		stop: make(chan struct{}),
+type Handler interface {
+	Tap(x, y float32, right bool)
+	DragStart(x, y float32)
+	DragMove(x, y float32)
+	DragEnd(x, y float32)
+	Scroll(x, y, dx, dy float32)
+	Zoom(cx, cy, factor float32)
+	Pan(dx, dy float32)
+}
+
+type mode int
+
+const (
+	modeIdle mode = iota
+	modePending
+	modeScroll
+	modeDrag
+	modeMulti
+)
+
+type point struct {
+	x float32
+	y float32
+}
+
+type multiState struct {
+	ids       [2]int
+	dist      float32
+	mid       point
+	startDist float32
+	startMid  point
+	startAt   time.Duration
+	moved     bool
+}
+
+type Recognizer struct {
+	handler  Handler
+	slop     float32
+	mode     mode
+	pointers map[int]point
+	primary  int
+	start    point
+	last     point
+	startAt  time.Duration
+	tapAt    time.Duration
+	tapPos   point
+	hasTap   bool
+	multi    multiState
+}
+
+func New(handler Handler, slop float32) *Recognizer {
+	return &Recognizer{
+		handler:  handler,
+		slop:     slop,
+		pointers: make(map[int]point),
 	}
-	t.ExtendBaseWidget(t)
-	go t.loop()
-	return t
 }
 
-func (t *Touchpad) Close() {
-	t.closeOnce.Do(func() { close(t.stop) })
+func (r *Recognizer) Process(e Event) {
+	switch e.Kind {
+	case Press:
+		r.press(e)
+	case Move:
+		r.move(e)
+	case Release, Cancel:
+		r.release(e)
+	}
 }
 
-func (t *Touchpad) SetDragMode(on bool) {
-	t.mu.Lock()
-	t.dragMode = on
-	t.mu.Unlock()
+func (r *Recognizer) press(e Event) {
+	r.pointers[e.ID] = point{e.X, e.Y}
+	switch len(r.pointers) {
+	case 1:
+		r.mode = modePending
+		r.primary = e.ID
+		r.start = point{e.X, e.Y}
+		r.last = r.start
+		r.startAt = e.At
+	case 2:
+		r.beginMulti(e.At)
+	}
 }
 
-func (t *Touchpad) SetZoomHandler(fn func(factor float64)) {
-	t.mu.Lock()
-	t.onZoom = fn
-	t.mu.Unlock()
+func (r *Recognizer) beginMulti(at time.Duration) {
+	if r.mode == modeDrag {
+		r.handler.DragEnd(r.last.x, r.last.y)
+	}
+	r.mode = modeMulti
+
+	i := 0
+	for id := range r.pointers {
+		if i < 2 {
+			r.multi.ids[i] = id
+			i++
+		}
+	}
+	p0 := r.pointers[r.multi.ids[0]]
+	p1 := r.pointers[r.multi.ids[1]]
+	r.multi.dist = distance(p0, p1)
+	r.multi.mid = midpoint(p0, p1)
+	r.multi.startDist = r.multi.dist
+	r.multi.startMid = r.multi.mid
+	r.multi.startAt = at
+	r.multi.moved = false
 }
 
-func (t *Touchpad) Tapped(*fyne.PointEvent) {
-	t.emit(protocol.TypeTap, protocol.Tap{Fingers: 1, Count: 1})
-}
-
-func (t *Touchpad) TappedSecondary(*fyne.PointEvent) {
-	t.emit(protocol.TypeTap, protocol.Tap{Fingers: 2, Count: 1})
-}
-
-func (t *Touchpad) Dragged(ev *fyne.DragEvent) {
-	size := t.Size()
-	width := float64(size.Width)
-	if width <= 0 {
+func (r *Recognizer) move(e Event) {
+	if _, ok := r.pointers[e.ID]; !ok {
 		return
 	}
+	p := point{e.X, e.Y}
+	r.pointers[e.ID] = p
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if !t.dragging {
-		t.dragging = true
-		t.zone = zoneMove
-		switch {
-		case ev.Position.Y >= size.Height-stripSize:
-			t.zone = zoneZoom
-		case ev.Position.X >= size.Width-stripSize:
-			t.zone = zoneScroll
-		}
-		if t.zone == zoneMove && t.dragMode {
-			t.dragActive = true
-			t.emit(protocol.TypeDrag, protocol.Drag{Phase: protocol.PhaseStart})
-		}
-	}
-
-	dx := float64(ev.Dragged.DX) / width
-	dy := float64(ev.Dragged.DY) / width
-
-	switch t.zone {
-	case zoneScroll:
-		t.scrollDY += dy
-	case zoneZoom:
-		if t.onZoom != nil && dx != 0 {
-			t.onZoom(math.Exp(dx * zoomGain))
-		}
-	default:
-		t.moveDX += dx
-		t.moveDY += dy
-	}
-}
-
-func (t *Touchpad) DragEnd() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	t.flushLocked()
-	if t.dragActive {
-		t.emit(protocol.TypeDrag, protocol.Drag{Phase: protocol.PhaseEnd})
-		t.dragActive = false
-	}
-	t.dragging = false
-}
-
-func (t *Touchpad) Scrolled(ev *fyne.ScrollEvent) {
-	dx := clamp(float64(ev.Scrolled.DX) / wheelDivisor)
-	dy := clamp(float64(ev.Scrolled.DY) / wheelDivisor)
-	if dx == 0 && dy == 0 {
-		return
-	}
-	t.emit(protocol.TypeScroll, protocol.Scroll{DX: dx, DY: dy})
-}
-
-func (t *Touchpad) loop() {
-	ticker := time.NewTicker(flushInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-t.stop:
+	switch r.mode {
+	case modePending:
+		if e.ID != r.primary || distance(r.start, p) <= r.slop {
 			return
-		case <-ticker.C:
-			t.mu.Lock()
-			t.flushLocked()
-			t.mu.Unlock()
 		}
-	}
-}
-
-func (t *Touchpad) flushLocked() {
-	if t.moveDX != 0 || t.moveDY != 0 {
-		dx, dy := clamp(t.moveDX), clamp(t.moveDY)
-		t.moveDX, t.moveDY = 0, 0
-		if t.dragActive {
-			t.emit(protocol.TypeDrag, protocol.Drag{Phase: protocol.PhaseMove, DX: dx, DY: dy})
+		if e.At-r.startAt >= longPress {
+			r.mode = modeDrag
+			r.handler.DragStart(r.start.x, r.start.y)
+			r.handler.DragMove(p.x, p.y)
 		} else {
-			t.emit(protocol.TypePointerMove, protocol.PointerMove{DX: dx, DY: dy})
+			r.mode = modeScroll
+			r.handler.Scroll(p.x, p.y, p.x-r.start.x, p.y-r.start.y)
+		}
+		r.last = p
+	case modeScroll:
+		if e.ID != r.primary {
+			return
+		}
+		r.handler.Scroll(p.x, p.y, p.x-r.last.x, p.y-r.last.y)
+		r.last = p
+	case modeDrag:
+		if e.ID != r.primary {
+			return
+		}
+		r.handler.DragMove(p.x, p.y)
+		r.last = p
+	case modeMulti:
+		r.updateMulti()
+	}
+}
+
+func (r *Recognizer) updateMulti() {
+	p0, ok0 := r.pointers[r.multi.ids[0]]
+	p1, ok1 := r.pointers[r.multi.ids[1]]
+	if !ok0 || !ok1 {
+		return
+	}
+
+	dist := distance(p0, p1)
+	mid := midpoint(p0, p1)
+
+	if dist > 0 && r.multi.dist > 0 && dist != r.multi.dist {
+		r.handler.Zoom(mid.x, mid.y, dist/r.multi.dist)
+	}
+	if mid.x != r.multi.mid.x || mid.y != r.multi.mid.y {
+		r.handler.Pan(mid.x-r.multi.mid.x, mid.y-r.multi.mid.y)
+	}
+
+	if absf(dist-r.multi.startDist) > r.slop || distance(mid, r.multi.startMid) > r.slop {
+		r.multi.moved = true
+	}
+	r.multi.dist = dist
+	r.multi.mid = mid
+}
+
+func (r *Recognizer) release(e Event) {
+	p, ok := r.pointers[e.ID]
+	if !ok {
+		return
+	}
+	delete(r.pointers, e.ID)
+	cancelled := e.Kind == Cancel
+
+	switch r.mode {
+	case modePending:
+		if e.ID == r.primary && !cancelled {
+			r.finishTap(p, e.At)
+		}
+	case modeDrag:
+		if e.ID == r.primary {
+			r.handler.DragEnd(p.x, p.y)
+		}
+	case modeMulti:
+		if len(r.pointers) == 0 && !cancelled && !r.multi.moved && e.At-r.multi.startAt < twoFingerTapMax {
+			r.handler.Tap(r.multi.startMid.x, r.multi.startMid.y, true)
 		}
 	}
-	if t.scrollDX != 0 || t.scrollDY != 0 {
-		dx, dy := clamp(t.scrollDX), clamp(t.scrollDY)
-		t.scrollDX, t.scrollDY = 0, 0
-		t.emit(protocol.TypeScroll, protocol.Scroll{DX: dx, DY: dy})
+
+	if len(r.pointers) == 0 {
+		r.mode = modeIdle
 	}
 }
 
-func (t *Touchpad) CreateRenderer() fyne.WidgetRenderer {
-	tint := color.NRGBA{R: 255, G: 255, B: 255, A: 28}
-	return &renderer{
-		scrollStrip: canvas.NewRectangle(tint),
-		zoomStrip:   canvas.NewRectangle(tint),
+func (r *Recognizer) finishTap(p point, at time.Duration) {
+	right := at-r.startAt >= longPress
+	x, y := p.x, p.y
+
+	if right {
+		r.hasTap = false
+	} else {
+		if r.hasTap && at-r.tapAt <= doubleTapWindow && distance(r.tapPos, p) <= r.slop*2 {
+			x, y = r.tapPos.x, r.tapPos.y
+		}
+		r.tapAt = at
+		r.tapPos = point{x, y}
+		r.hasTap = true
 	}
+	r.handler.Tap(x, y, right)
 }
 
-type renderer struct {
-	scrollStrip *canvas.Rectangle
-	zoomStrip   *canvas.Rectangle
+func distance(a, b point) float32 {
+	return float32(math.Hypot(float64(a.x-b.x), float64(a.y-b.y)))
 }
 
-func (r *renderer) Layout(size fyne.Size) {
-	r.scrollStrip.Move(fyne.NewPos(size.Width-stripSize, 0))
-	r.scrollStrip.Resize(fyne.NewSize(stripSize, size.Height-stripSize))
-	r.zoomStrip.Move(fyne.NewPos(0, size.Height-stripSize))
-	r.zoomStrip.Resize(fyne.NewSize(size.Width, stripSize))
+func midpoint(a, b point) point {
+	return point{(a.x + b.x) / 2, (a.y + b.y) / 2}
 }
 
-func (r *renderer) MinSize() fyne.Size {
-	return fyne.NewSize(minPadSize, minPadSize)
-}
-
-func (r *renderer) Refresh() {
-	r.scrollStrip.Refresh()
-	r.zoomStrip.Refresh()
-}
-
-func (r *renderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.scrollStrip, r.zoomStrip}
-}
-
-func (r *renderer) Destroy() {}
-
-func clamp(v float64) float64 {
-	return math.Max(-1, math.Min(1, v))
+func absf(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }

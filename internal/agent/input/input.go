@@ -15,7 +15,7 @@ import (
 const (
 	DefaultSensitivity  = 1.5
 	DefaultAcceleration = 0.6
-	DefaultScrollSpeed  = 30.0
+	DefaultScrollSpeed  = 15.0
 	DefaultPinchSpeed   = 20.0
 	accelerationCap     = 40.0
 )
@@ -135,6 +135,27 @@ func (i *Injector) Handle(env protocol.Envelope) error {
 			return err
 		}
 		robotgo.Type(t.Text)
+		return nil
+	case protocol.TypeTouchTap:
+		var t protocol.TouchTap
+		if err := env.Decode(&t); err != nil {
+			return err
+		}
+		i.touchTap(t)
+		return nil
+	case protocol.TypeTouchDrag:
+		var d protocol.TouchDrag
+		if err := env.Decode(&d); err != nil {
+			return err
+		}
+		return i.touchDrag(d)
+	case protocol.TypeTouchScroll:
+		var s protocol.TouchScroll
+		if err := env.Decode(&s); err != nil {
+			return err
+		}
+		i.moveTo(s.X, s.Y)
+		i.scroll(s.DX, s.DY)
 		return nil
 	default:
 		return ErrNotInputMessage
@@ -344,17 +365,47 @@ func take(rem *float64, delta float64) int {
 	return int(whole)
 }
 
-func (i *Injector) CursorPosition() (float64, float64) {
-	i.mu.Lock()
-	w, h := i.screenW, i.screenH
-	i.mu.Unlock()
-	if w <= 0 || h <= 0 {
-		return 0, 0
+func (i *Injector) moveTo(x, y float64) {
+	if i.screenW <= 0 || i.screenH <= 0 {
+		return
 	}
-	x, y := robotgo.Location()
-	return clamp01(float64(x) / float64(w)), clamp01(float64(y) / float64(h))
+	robotgo.Move(
+		int(math.Round(x*float64(i.screenW-1))),
+		int(math.Round(y*float64(i.screenH-1))),
+	)
 }
 
-func clamp01(v float64) float64 {
-	return math.Max(0, math.Min(1, v))
+func (i *Injector) touchTap(t protocol.TouchTap) {
+	i.moveTo(t.X, t.Y)
+	button := "left"
+	if t.Button == protocol.TouchRight {
+		button = "right"
+	}
+	robotgo.Click(button, false)
+}
+
+func (i *Injector) touchDrag(d protocol.TouchDrag) error {
+	switch d.Phase {
+	case protocol.PhaseStart:
+		i.moveTo(d.X, d.Y)
+		if i.dragging {
+			return nil
+		}
+		if err := robotgo.Toggle("left", "down"); err != nil {
+			return err
+		}
+		i.dragging = true
+	case protocol.PhaseMove:
+		if i.dragging {
+			i.moveTo(d.X, d.Y)
+		}
+	case protocol.PhaseEnd:
+		if !i.dragging {
+			return nil
+		}
+		i.moveTo(d.X, d.Y)
+		i.dragging = false
+		return robotgo.Toggle("left", "up")
+	}
+	return nil
 }
