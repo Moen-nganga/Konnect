@@ -1,12 +1,13 @@
 package protocol
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 )
 
-const Version = 1
+const Version = 2
 
 type MessageType string
 
@@ -21,6 +22,7 @@ const (
 	TypeSwipe       MessageType = "swipe"
 	TypeKey         MessageType = "key"
 	TypeText        MessageType = "text"
+	TypeCursor      MessageType = "cursor"
 	TypeFrame       MessageType = "frame"
 	TypeOpenApp     MessageType = "open_app"
 	TypeHeartbeat   MessageType = "heartbeat"
@@ -39,6 +41,7 @@ var knownTypes = map[MessageType]struct{}{
 	TypeSwipe:       {},
 	TypeKey:         {},
 	TypeText:        {},
+	TypeCursor:      {},
 	TypeFrame:       {},
 	TypeOpenApp:     {},
 	TypeHeartbeat:   {},
@@ -56,6 +59,7 @@ type Envelope struct {
 	Type    MessageType     `json:"type"`
 	Seq     uint64          `json:"seq,omitempty"`
 	Payload json.RawMessage `json:"payload,omitempty"`
+	Data    []byte          `json:"-"`
 }
 
 func NewEnvelope(t MessageType, seq uint64, payload any) (Envelope, error) {
@@ -64,6 +68,20 @@ func NewEnvelope(t MessageType, seq uint64, payload any) (Envelope, error) {
 	}
 	env := Envelope{Type: t, Seq: seq}
 	if payload == nil {
+		return env, nil
+	}
+	if f, ok := payload.(Frame); ok {
+		header, err := json.Marshal(frameHeader{
+			Format:    f.Format,
+			Width:     f.Width,
+			Height:    f.Height,
+			Timestamp: f.Timestamp,
+		})
+		if err != nil {
+			return Envelope{}, err
+		}
+		env.Payload = header
+		env.Data = f.Data
 		return env, nil
 	}
 	raw, err := json.Marshal(payload)
@@ -95,6 +113,20 @@ func Unmarshal(data []byte) (Envelope, error) {
 func (e Envelope) Decode(v any) error {
 	if len(e.Payload) == 0 {
 		return ErrEmptyPayload
+	}
+	if f, ok := v.(*Frame); ok {
+		var h frameHeader
+		if err := json.Unmarshal(e.Payload, &h); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidMessage, err)
+		}
+		*f = Frame{
+			Format:    h.Format,
+			Width:     h.Width,
+			Height:    h.Height,
+			Timestamp: h.Timestamp,
+			Data:      e.Data,
+		}
+		return f.Validate()
 	}
 	if err := json.Unmarshal(e.Payload, v); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidMessage, err)
@@ -192,4 +224,42 @@ const (
 type ErrorPayload struct {
 	Code    ErrorCode `json:"code"`
 	Message string    `json:"message"`
+}
+
+type frameHeader struct {
+	Format    FrameFormat `json:"format"`
+	Width     int         `json:"width"`
+	Height    int         `json:"height"`
+	Timestamp int64       `json:"timestamp"`
+}
+
+func (e Envelope) MarshalBinary() ([]byte, error) {
+	if _, ok := knownTypes[e.Type]; !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownType, e.Type)
+	}
+	head, err := json.Marshal(e)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 4+len(head)+len(e.Data))
+	binary.BigEndian.PutUint32(out, uint32(len(head)))
+	copy(out[4:], head)
+	copy(out[4+len(head):], e.Data)
+	return out, nil
+}
+
+func UnmarshalBinary(data []byte) (Envelope, error) {
+	if len(data) < 4 {
+		return Envelope{}, fmt.Errorf("%w: message too short", ErrInvalidMessage)
+	}
+	n := int(binary.BigEndian.Uint32(data))
+	if n > len(data)-4 {
+		return Envelope{}, fmt.Errorf("%w: bad header length", ErrInvalidMessage)
+	}
+	e, err := Unmarshal(data[4 : 4+n])
+	if err != nil {
+		return Envelope{}, err
+	}
+	e.Data = data[4+n:]
+	return e, nil
 }

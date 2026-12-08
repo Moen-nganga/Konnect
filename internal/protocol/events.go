@@ -165,3 +165,17 @@ func (t Text) Validate() error {
 	}
 	return nil
 }
+
+type CursorPosition struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+}
+
+func (c CursorPosition) Validate() error {
+	for _, v := range []float64{c.X, c.Y} {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+			return fmt.Errorf("%w: cursor position must be between 0 and 1", ErrInvalidMessage)
+		}
+	}
+	return nil
+}

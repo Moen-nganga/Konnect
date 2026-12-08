@@ -66,6 +66,7 @@ func New(cfg Config) *Injector {
 		cfg:  cfg.withDefaults(),
 		held: make(map[string][]interface{}),
 	}
+	robotgo.MouseSleep = 0
 	i.Refresh()
 	return i
 }
@@ -341,4 +342,19 @@ func take(rem *float64, delta float64) int {
 	whole := math.Trunc(total)
 	*rem = total - whole
 	return int(whole)
+}
+
+func (i *Injector) CursorPosition() (float64, float64) {
+	i.mu.Lock()
+	w, h := i.screenW, i.screenH
+	i.mu.Unlock()
+	if w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	x, y := robotgo.Location()
+	return clamp01(float64(x) / float64(w)), clamp01(float64(y) / float64(h))
+}
+
+func clamp01(v float64) float64 {
+	return math.Max(0, math.Min(1, v))
 }

@@ -41,7 +41,17 @@ func (c *WSConn) Send(ctx context.Context, env protocol.Envelope) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	data, err := env.Marshal()
+	msgType := websocket.TextMessage
+	var (
+		data []byte
+		err  error
+	)
+	if len(env.Data) > 0 {
+		msgType = websocket.BinaryMessage
+		data, err = env.MarshalBinary()
+	} else {
+		data, err = env.Marshal()
+	}
 	if err != nil {
 		return err
 	}
@@ -56,7 +66,7 @@ func (c *WSConn) Send(ctx context.Context, env protocol.Envelope) error {
 	if err := c.ws.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
-	return c.ws.WriteMessage(websocket.TextMessage, data)
+	return c.ws.WriteMessage(msgType, data)
 }
 
 func (c *WSConn) Receive(ctx context.Context) (protocol.Envelope, error) {
@@ -78,10 +88,13 @@ func (c *WSConn) Receive(ctx context.Context) (protocol.Envelope, error) {
 		}
 		return protocol.Envelope{}, err
 	}
-	if msgType != websocket.TextMessage {
-		return protocol.Envelope{}, fmt.Errorf("%w: unexpected frame type", protocol.ErrInvalidMessage)
+	switch msgType {
+	case websocket.BinaryMessage:
+		return protocol.UnmarshalBinary(data)
+	case websocket.TextMessage:
+		return protocol.Unmarshal(data)
 	}
-	return protocol.Unmarshal(data)
+	return protocol.Envelope{}, fmt.Errorf("%w: unexpected message type", protocol.ErrInvalidMessage)
 }
 
 func (c *WSConn) Close() error {

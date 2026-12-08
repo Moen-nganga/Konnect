@@ -20,13 +20,15 @@ type zone int
 const (
 	zoneMove zone = iota
 	zoneScroll
+	zoneZoom
 )
 
 const (
-	flushInterval         = 25 * time.Millisecond
-	stripWidth    float32 = 56
+	flushInterval         = 8 * time.Millisecond
+	stripSize     float32 = 56
 	minPadSize    float32 = 120
 	wheelDivisor          = 400.0
+	zoomGain              = 2.0
 )
 
 type Touchpad struct {
@@ -34,6 +36,7 @@ type Touchpad struct {
 	emit      Emit
 	stop      chan struct{}
 	closeOnce sync.Once
+	onZoom    func(factor float64)
 
 	mu         sync.Mutex
 	dragMode   bool
@@ -66,6 +69,12 @@ func (t *Touchpad) SetDragMode(on bool) {
 	t.mu.Unlock()
 }
 
+func (t *Touchpad) SetZoomHandler(fn func(factor float64)) {
+	t.mu.Lock()
+	t.onZoom = fn
+	t.mu.Unlock()
+}
+
 func (t *Touchpad) Tapped(*fyne.PointEvent) {
 	t.emit(protocol.TypeTap, protocol.Tap{Fingers: 1, Count: 1})
 }
@@ -75,7 +84,8 @@ func (t *Touchpad) TappedSecondary(*fyne.PointEvent) {
 }
 
 func (t *Touchpad) Dragged(ev *fyne.DragEvent) {
-	width := float64(t.Size().Width)
+	size := t.Size()
+	width := float64(size.Width)
 	if width <= 0 {
 		return
 	}
@@ -86,7 +96,10 @@ func (t *Touchpad) Dragged(ev *fyne.DragEvent) {
 	if !t.dragging {
 		t.dragging = true
 		t.zone = zoneMove
-		if ev.Position.X >= t.Size().Width-stripWidth {
+		switch {
+		case ev.Position.Y >= size.Height-stripSize:
+			t.zone = zoneZoom
+		case ev.Position.X >= size.Width-stripSize:
 			t.zone = zoneScroll
 		}
 		if t.zone == zoneMove && t.dragMode {
@@ -98,12 +111,17 @@ func (t *Touchpad) Dragged(ev *fyne.DragEvent) {
 	dx := float64(ev.Dragged.DX) / width
 	dy := float64(ev.Dragged.DY) / width
 
-	if t.zone == zoneScroll {
+	switch t.zone {
+	case zoneScroll:
 		t.scrollDY += dy
-		return
+	case zoneZoom:
+		if t.onZoom != nil && dx != 0 {
+			t.onZoom(math.Exp(dx * zoomGain))
+		}
+	default:
+		t.moveDX += dx
+		t.moveDY += dy
 	}
-	t.moveDX += dx
-	t.moveDY += dy
 }
 
 func (t *Touchpad) DragEnd() {
@@ -160,17 +178,23 @@ func (t *Touchpad) flushLocked() {
 }
 
 func (t *Touchpad) CreateRenderer() fyne.WidgetRenderer {
-	strip := canvas.NewRectangle(color.NRGBA{R: 255, G: 255, B: 255, A: 28})
-	return &renderer{strip: strip}
+	tint := color.NRGBA{R: 255, G: 255, B: 255, A: 28}
+	return &renderer{
+		scrollStrip: canvas.NewRectangle(tint),
+		zoomStrip:   canvas.NewRectangle(tint),
+	}
 }
 
 type renderer struct {
-	strip *canvas.Rectangle
+	scrollStrip *canvas.Rectangle
+	zoomStrip   *canvas.Rectangle
 }
 
 func (r *renderer) Layout(size fyne.Size) {
-	r.strip.Move(fyne.NewPos(size.Width-stripWidth, 0))
-	r.strip.Resize(fyne.NewSize(stripWidth, size.Height))
+	r.scrollStrip.Move(fyne.NewPos(size.Width-stripSize, 0))
+	r.scrollStrip.Resize(fyne.NewSize(stripSize, size.Height-stripSize))
+	r.zoomStrip.Move(fyne.NewPos(0, size.Height-stripSize))
+	r.zoomStrip.Resize(fyne.NewSize(size.Width, stripSize))
 }
 
 func (r *renderer) MinSize() fyne.Size {
@@ -178,11 +202,12 @@ func (r *renderer) MinSize() fyne.Size {
 }
 
 func (r *renderer) Refresh() {
-	r.strip.Refresh()
+	r.scrollStrip.Refresh()
+	r.zoomStrip.Refresh()
 }
 
 func (r *renderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.strip}
+	return []fyne.CanvasObject{r.scrollStrip, r.zoomStrip}
 }
 
 func (r *renderer) Destroy() {}
