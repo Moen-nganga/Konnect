@@ -20,7 +20,12 @@ const (
 	accelerationCap     = 40.0
 )
 
-var ErrNotInputMessage = errors.New("input: not an input message")
+var (
+	ErrNotInputMessage = errors.New("input: not an input message")
+	ErrKeyboardBusy    = errors.New("input: keyboard queue is full")
+)
+
+const keyQueueSize = 1024
 
 type Config struct {
 	Sensitivity   float64
@@ -59,15 +64,20 @@ type Injector struct {
 	lastScale  float64
 	dragging   bool
 	held       map[string][]interface{}
+	kmu        sync.Mutex
+	keys       chan keyJob
 }
 
 func New(cfg Config) *Injector {
 	i := &Injector{
 		cfg:  cfg.withDefaults(),
 		held: make(map[string][]interface{}),
+		keys: make(chan keyJob, keyQueueSize),
 	}
 	robotgo.MouseSleep = 0
+	robotgo.KeySleep = 0
 	i.Refresh()
+	go i.keyLoop()
 	return i
 }
 
@@ -80,6 +90,24 @@ func (i *Injector) Refresh() {
 }
 
 func (i *Injector) Handle(env protocol.Envelope) error {
+	switch env.Type {
+	case protocol.TypeKey:
+		var k protocol.Key
+		if err := env.Decode(&k); err != nil {
+			return err
+		}
+		return i.enqueue(keyJob{key: &k})
+	case protocol.TypeText:
+		var t protocol.Text
+		if err := env.Decode(&t); err != nil {
+			return err
+		}
+		return i.enqueue(keyJob{text: t.Text})
+	}
+	return i.handlePointer(env)
+}
+
+func (i *Injector) handlePointer(env protocol.Envelope) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
@@ -123,19 +151,6 @@ func (i *Injector) Handle(env protocol.Envelope) error {
 			return err
 		}
 		return i.swipe(s)
-	case protocol.TypeKey:
-		var k protocol.Key
-		if err := env.Decode(&k); err != nil {
-			return err
-		}
-		return i.key(k)
-	case protocol.TypeText:
-		var t protocol.Text
-		if err := env.Decode(&t); err != nil {
-			return err
-		}
-		robotgo.Type(t.Text)
-		return nil
 	case protocol.TypeTouchTap:
 		var t protocol.TouchTap
 		if err := env.Decode(&t); err != nil {
@@ -173,6 +188,15 @@ func (i *Injector) Release() error {
 		}
 		i.dragging = false
 	}
+drain:
+	for {
+		select {
+		case <-i.keys:
+		default:
+			break drain
+		}
+	}
+	i.kmu.Lock()
 	for name, mods := range i.held {
 		args := append([]interface{}{"up"}, mods...)
 		if err := robotgo.KeyToggle(name, args...); err != nil {
@@ -180,6 +204,7 @@ func (i *Injector) Release() error {
 		}
 		delete(i.held, name)
 	}
+	i.kmu.Unlock()
 	i.moveRemX, i.moveRemY = 0, 0
 	i.scrollRemX, i.scrollRemY = 0, 0
 	i.pinchRem, i.lastScale = 0, 0
@@ -408,4 +433,55 @@ func (i *Injector) touchDrag(d protocol.TouchDrag) error {
 		return robotgo.Toggle("left", "up")
 	}
 	return nil
+}
+
+type keyJob struct {
+	text string
+	key  *protocol.Key
+}
+
+func (i *Injector) enqueue(job keyJob) error {
+	select {
+	case i.keys <- job:
+		return nil
+	default:
+		return ErrKeyboardBusy
+	}
+}
+
+func (i *Injector) keyLoop() {
+	for job := range i.keys {
+		var text strings.Builder
+		current := job
+
+		for {
+			if current.key == nil {
+				text.WriteString(current.text)
+			} else {
+				i.typeText(&text)
+				i.kmu.Lock()
+				_ = i.key(*current.key)
+				i.kmu.Unlock()
+			}
+
+			select {
+			case next := <-i.keys:
+				current = next
+				continue
+			default:
+			}
+			break
+		}
+		i.typeText(&text)
+	}
+}
+
+func (i *Injector) typeText(text *strings.Builder) {
+	if text.Len() == 0 {
+		return
+	}
+	i.kmu.Lock()
+	robotgo.Type(text.String())
+	i.kmu.Unlock()
+	text.Reset()
 }

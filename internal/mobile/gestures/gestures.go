@@ -86,6 +86,14 @@ func New(handler Handler, slop float32) *Recognizer {
 	}
 }
 
+func (r *Recognizer) Reset() {
+	if r.mode == modeDrag {
+		r.handler.DragEnd(r.last.x, r.last.y)
+	}
+	r.mode = modeIdle
+	clear(r.pointers)
+}
+
 func (r *Recognizer) Process(e Event) {
 	switch e.Kind {
 	case Press:

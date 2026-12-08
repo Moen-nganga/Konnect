@@ -140,6 +140,7 @@ func (r *RemoteScreen) Layout(gtx layout.Context) layout.Dimensions {
 	}
 	if r.keyboardBtn.Clicked(gtx) {
 		r.keyboard.Toggle(gtx)
+		r.rec.Reset()
 	}
 	if r.endBtn.Clicked(gtx) {
 		go r.client.End()

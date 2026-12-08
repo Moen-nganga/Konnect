@@ -1,7 +1,9 @@
 package ui
 
 import (
-	"gioui.org/io/event"
+	"image/color"
+	"strings"
+
 	"gioui.org/io/key"
 	"gioui.org/layout"
 	"gioui.org/unit"
@@ -11,31 +13,21 @@ import (
 	"github.com/Moen-nganga/konnect/internal/protocol"
 )
 
-type PostFunc func(t protocol.MessageType, payload any)
+const (
+	sentinel     = '\u200b'
+	bufferRunes  = 24
+	maxBackspace = 64
+)
 
-var keyNames = map[key.Name]string{
-	key.NameReturn:         "enter",
-	key.NameEnter:          "enter",
-	key.NameDeleteBackward: "backspace",
-	key.NameDeleteForward:  "delete",
-	key.NameTab:            "tab",
-	key.NameEscape:         "esc",
-	key.NameUpArrow:        "up",
-	key.NameDownArrow:      "down",
-	key.NameLeftArrow:      "left",
-	key.NameRightArrow:     "right",
-	key.NameHome:           "home",
-	key.NameEnd:            "end",
-	key.NamePageUp:         "pageup",
-	key.NamePageDown:       "pagedown",
-}
+type PostFunc func(t protocol.MessageType, payload any)
 
 type Keyboard struct {
 	th      *material.Theme
 	post    PostFunc
-	tag     int
-	filters []event.Filter
+	editor  widget.Editor
+	buffer  string
 	visible bool
+	done    widget.Clickable
 	esc     widget.Clickable
 	tab     widget.Clickable
 	ctrl    widget.Bool
@@ -44,18 +36,29 @@ type Keyboard struct {
 }
 
 func NewKeyboard(th *material.Theme, post PostFunc) *Keyboard {
-	k := &Keyboard{th: th, post: post}
-	k.filters = append(k.filters, key.FocusFilter{Target: &k.tag})
-	for name := range keyNames {
-		k.filters = append(k.filters, key.Filter{Focus: &k.tag, Name: name})
+	k := &Keyboard{
+		th:     th,
+		post:   post,
+		buffer: strings.Repeat(string(sentinel), bufferRunes),
 	}
+	k.editor.SingleLine = true
+	k.editor.Submit = true
+	k.editor.InputHint = key.HintPassword
+	k.reset()
 	return k
+}
+
+func (k *Keyboard) reset() {
+	k.editor.SetText(k.buffer)
+	n := len([]rune(k.buffer))
+	k.editor.SetCaret(n, n)
 }
 
 func (k *Keyboard) Toggle(gtx layout.Context) {
 	k.visible = !k.visible
 	if k.visible {
-		gtx.Execute(key.FocusCmd{Tag: &k.tag})
+		k.reset()
+		gtx.Execute(key.FocusCmd{Tag: &k.editor})
 		gtx.Execute(key.SoftKeyboardCmd{Show: true})
 		return
 	}
@@ -107,34 +110,51 @@ func (k *Keyboard) typed(r rune) {
 	k.clearModifiers()
 }
 
+func (k *Keyboard) sync() {
+	if k.editor.Text() == k.buffer {
+		return
+	}
+
+	current := []rune(k.editor.Text())
+	old := []rune(k.buffer)
+
+	prefix := 0
+	for prefix < len(old) && prefix < len(current) && old[prefix] == current[prefix] {
+		prefix++
+	}
+
+	removed := min(len(old)-prefix, maxBackspace)
+	for i := 0; i < removed; i++ {
+		k.press("backspace")
+	}
+	for _, r := range current[prefix:] {
+		if r != sentinel {
+			k.typed(r)
+		}
+	}
+	k.reset()
+}
+
 func (k *Keyboard) Layout(gtx layout.Context) layout.Dimensions {
 	if !k.visible {
 		return layout.Dimensions{}
 	}
 
-	event.Op(gtx.Ops, &k.tag)
-	key.InputHintOp{Tag: &k.tag, Hint: key.HintAny}.Add(gtx.Ops)
-
 	for {
-		ev, ok := gtx.Event(k.filters...)
+		ev, ok := k.editor.Update(gtx)
 		if !ok {
 			break
 		}
-		switch e := ev.(type) {
-		case key.EditEvent:
-			for _, r := range e.Text {
-				k.typed(r)
-			}
-		case key.Event:
-			if e.State != key.Press {
-				continue
-			}
-			if name, ok := keyNames[e.Name]; ok {
-				k.press(name)
-			}
+		if _, submitted := ev.(widget.SubmitEvent); submitted {
+			k.press("enter")
 		}
 	}
+	k.sync()
 
+	if k.done.Clicked(gtx) {
+		k.Toggle(gtx)
+		return layout.Dimensions{}
+	}
 	if k.esc.Clicked(gtx) {
 		k.press("esc")
 	}
@@ -142,15 +162,40 @@ func (k *Keyboard) Layout(gtx layout.Context) layout.Dimensions {
 		k.press("tab")
 	}
 
+	gap := layout.Spacer{Width: unit.Dp(6)}.Layout
+
 	return layout.UniformInset(unit.Dp(4)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(material.Button(k.th, &k.esc, "Esc").Layout),
-			layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-			layout.Rigid(material.Button(k.th, &k.tab, "Tab").Layout),
-			layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-			layout.Rigid(material.CheckBox(k.th, &k.ctrl, "Ctrl").Layout),
-			layout.Rigid(material.CheckBox(k.th, &k.alt, "Alt").Layout),
-			layout.Rigid(material.CheckBox(k.th, &k.win, "Win").Layout),
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, k.inputBox),
+					layout.Rigid(gap),
+					layout.Rigid(material.Button(k.th, &k.done, "Done").Layout),
+				)
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(material.Button(k.th, &k.esc, "Esc").Layout),
+					layout.Rigid(gap),
+					layout.Rigid(material.Button(k.th, &k.tab, "Tab").Layout),
+					layout.Rigid(gap),
+					layout.Rigid(material.CheckBox(k.th, &k.ctrl, "Ctrl").Layout),
+					layout.Rigid(material.CheckBox(k.th, &k.alt, "Alt").Layout),
+					layout.Rigid(material.CheckBox(k.th, &k.win, "Win").Layout),
+				)
+			}),
 		)
+	})
+}
+
+func (k *Keyboard) inputBox(gtx layout.Context) layout.Dimensions {
+	border := widget.Border{
+		Color:        color.NRGBA{R: 120, G: 120, B: 120, A: 255},
+		CornerRadius: unit.Dp(4),
+		Width:        unit.Dp(1),
+	}
+	return border.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.UniformInset(unit.Dp(8)).Layout(gtx, material.Editor(k.th, &k.editor, "Typing goes to your PC").Layout)
 	})
 }
