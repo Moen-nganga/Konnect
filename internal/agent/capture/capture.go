@@ -19,7 +19,7 @@ const (
 	DefaultDisplay  = 0
 	DefaultMaxWidth = 1280
 	DefaultQuality  = 60
-	DefaultFPS      = 15
+	DefaultFPS      = 20
 	minMaxWidth     = 160
 	maxFPS          = 60
 	maxFailures     = 30

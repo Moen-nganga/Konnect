@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-const Version = 3
+const Version = 4
 
 type MessageType string
 
@@ -26,6 +26,7 @@ const (
 	TypeTouchDrag   MessageType = "touch_drag"
 	TypeTouchScroll MessageType = "touch_scroll"
 	TypeFrame       MessageType = "frame"
+	TypeFrameAck    MessageType = "frame_ack"
 	TypeOpenApp     MessageType = "open_app"
 	TypeHeartbeat   MessageType = "heartbeat"
 	TypeEndSession  MessageType = "end_session"
@@ -47,6 +48,7 @@ var knownTypes = map[MessageType]struct{}{
 	TypeTouchDrag:   {},
 	TypeTouchScroll: {},
 	TypeFrame:       {},
+	TypeFrameAck:    {},
 	TypeOpenApp:     {},
 	TypeHeartbeat:   {},
 	TypeEndSession:  {},

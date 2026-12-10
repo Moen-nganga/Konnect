@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,8 +19,42 @@ const (
 	DefaultReadTimeout       = 20 * time.Second
 	DefaultHandshakeTimeout  = 10 * time.Second
 	DefaultGracePeriod       = 2 * time.Minute
-	frameBuffer              = 2
+	frameBuffer              = 1
 )
+
+const (
+	maxInflight = 2
+	ackStall    = 2 * time.Second
+)
+
+type flow struct {
+	inflight atomic.Int32
+	lastAck  atomic.Int64
+}
+
+func (f *flow) canSend() bool {
+	if f.inflight.Load() < maxInflight {
+		return true
+	}
+	if time.Since(time.Unix(0, f.lastAck.Load())) > ackStall {
+		f.inflight.Store(0)
+		return true
+	}
+	return false
+}
+
+func (f *flow) sent() {
+	if f.inflight.Add(1) == 1 {
+		f.lastAck.Store(time.Now().UnixNano())
+	}
+}
+
+func (f *flow) acked() {
+	if f.inflight.Add(-1) < 0 {
+		f.inflight.Store(0)
+	}
+	f.lastAck.Store(time.Now().UnixNano())
+}
 
 var (
 	ErrBusy         = errors.New("session: another device is already connected")
@@ -243,6 +278,9 @@ func (m *Manager) run(ctx context.Context, conn transport.Conn, wantsFrames bool
 		return conn.Send(ctx, env)
 	}
 
+	fl := &flow{}
+	fl.lastAck.Store(time.Now().UnixNano())
+
 	var wg sync.WaitGroup
 
 	wg.Add(1)
@@ -257,11 +295,11 @@ func (m *Manager) run(ctx context.Context, conn transport.Conn, wantsFrames bool
 		go func() {
 			defer wg.Done()
 			defer cancel()
-			m.frameLoop(ctx, send)
+			m.frameLoop(ctx, send, fl)
 		}()
 	}
 
-	ended, err := m.readLoop(ctx, conn, send)
+	ended, err := m.readLoop(ctx, conn, send, fl)
 	cancel()
 	wg.Wait()
 	return ended, err
@@ -283,12 +321,14 @@ func (m *Manager) heartbeatLoop(ctx context.Context, send sendFunc) {
 	}
 }
 
-func (m *Manager) frameLoop(ctx context.Context, send sendFunc) {
+func (m *Manager) frameLoop(ctx context.Context, send sendFunc, fl *flow) {
 	frames := make(chan protocol.Frame, frameBuffer)
 	capErr := make(chan error, 1)
 	go func() {
 		capErr <- m.capturer.Run(ctx, frames)
 	}()
+
+	var last []byte
 
 	for {
 		select {
@@ -303,14 +343,19 @@ func (m *Manager) frameLoop(ctx context.Context, send sendFunc) {
 			}
 			return
 		case frame := <-frames:
+			if bytes.Equal(frame.Data, last) || !fl.canSend() {
+				continue
+			}
 			if err := send(protocol.TypeFrame, frame); err != nil {
 				return
 			}
+			fl.sent()
+			last = frame.Data
 		}
 	}
 }
 
-func (m *Manager) readLoop(ctx context.Context, conn transport.Conn, send sendFunc) (bool, error) {
+func (m *Manager) readLoop(ctx context.Context, conn transport.Conn, send sendFunc, fl *flow) (bool, error) {
 	for {
 		rctx, cancel := context.WithTimeout(ctx, m.cfg.ReadTimeout)
 		env, err := conn.Receive(rctx)
@@ -330,6 +375,8 @@ func (m *Manager) readLoop(ctx context.Context, conn transport.Conn, send sendFu
 		switch {
 		case env.Type == protocol.TypeEndSession:
 			return true, nil
+		case env.Type == protocol.TypeFrameAck:
+			fl.acked()
 		case isInput(env.Type):
 			if err := m.injector.Handle(env); err != nil {
 				_ = send(protocol.TypeError, protocol.ErrorPayload{

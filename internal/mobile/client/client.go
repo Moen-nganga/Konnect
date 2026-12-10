@@ -299,6 +299,7 @@ func (c *Client) readLoop() {
 
 		switch env.Type {
 		case protocol.TypeFrame:
+			c.Post(protocol.TypeFrameAck, nil)
 			var frame protocol.Frame
 			if err := env.Decode(&frame); err == nil {
 				c.pushFrame(frame)

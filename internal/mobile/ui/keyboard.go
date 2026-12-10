@@ -16,7 +16,9 @@ import (
 const (
 	sentinel     = '\u200b'
 	bufferRunes  = 24
+	maxBuffer    = bufferRunes * 8
 	maxBackspace = 64
+	maxEcho      = 40
 )
 
 type PostFunc func(t protocol.MessageType, payload any)
@@ -25,7 +27,9 @@ type Keyboard struct {
 	th      *material.Theme
 	post    PostFunc
 	editor  widget.Editor
+	fresh   string
 	buffer  string
+	echo    []rune
 	visible bool
 	done    widget.Clickable
 	esc     widget.Clickable
@@ -37,9 +41,9 @@ type Keyboard struct {
 
 func NewKeyboard(th *material.Theme, post PostFunc) *Keyboard {
 	k := &Keyboard{
-		th:     th,
-		post:   post,
-		buffer: strings.Repeat(string(sentinel), bufferRunes),
+		th:    th,
+		post:  post,
+		fresh: strings.Repeat(string(sentinel), bufferRunes),
 	}
 	k.editor.SingleLine = true
 	k.editor.Submit = true
@@ -49,8 +53,9 @@ func NewKeyboard(th *material.Theme, post PostFunc) *Keyboard {
 }
 
 func (k *Keyboard) reset() {
-	k.editor.SetText(k.buffer)
-	n := len([]rune(k.buffer))
+	k.buffer = k.fresh
+	k.editor.SetText(k.fresh)
+	n := len([]rune(k.fresh))
 	k.editor.SetCaret(n, n)
 }
 
@@ -58,6 +63,7 @@ func (k *Keyboard) Toggle(gtx layout.Context) {
 	k.visible = !k.visible
 	if k.visible {
 		k.reset()
+		k.echo = nil
 		gtx.Execute(key.FocusCmd{Tag: &k.editor})
 		gtx.Execute(key.SoftKeyboardCmd{Show: true})
 		return
@@ -100,6 +106,7 @@ func (k *Keyboard) typed(r rune) {
 	mods := k.modifiers()
 	if len(mods) == 0 {
 		k.post(protocol.TypeText, protocol.Text{Text: string(r)})
+		k.addEcho(r)
 		return
 	}
 	k.post(protocol.TypeKey, protocol.Key{
@@ -110,12 +117,26 @@ func (k *Keyboard) typed(r rune) {
 	k.clearModifiers()
 }
 
+func (k *Keyboard) addEcho(r rune) {
+	k.echo = append(k.echo, r)
+	if len(k.echo) > maxEcho {
+		k.echo = k.echo[len(k.echo)-maxEcho:]
+	}
+}
+
+func (k *Keyboard) dropEcho() {
+	if len(k.echo) > 0 {
+		k.echo = k.echo[:len(k.echo)-1]
+	}
+}
+
 func (k *Keyboard) sync() {
-	if k.editor.Text() == k.buffer {
+	text := k.editor.Text()
+	if text == k.buffer {
 		return
 	}
 
-	current := []rune(k.editor.Text())
+	current := []rune(text)
 	old := []rune(k.buffer)
 
 	prefix := 0
@@ -126,13 +147,25 @@ func (k *Keyboard) sync() {
 	removed := min(len(old)-prefix, maxBackspace)
 	for i := 0; i < removed; i++ {
 		k.press("backspace")
+		k.dropEcho()
 	}
 	for _, r := range current[prefix:] {
 		if r != sentinel {
 			k.typed(r)
 		}
 	}
-	k.reset()
+
+	k.buffer = text
+	if n := len(current); n < bufferRunes/2 || n > maxBuffer {
+		k.reset()
+	}
+}
+
+func (k *Keyboard) echoText() string {
+	if len(k.echo) == 0 {
+		return "Typing goes to your PC"
+	}
+	return string(k.echo)
 }
 
 func (k *Keyboard) Layout(gtx layout.Context) layout.Dimensions {
@@ -147,6 +180,7 @@ func (k *Keyboard) Layout(gtx layout.Context) layout.Dimensions {
 		}
 		if _, submitted := ev.(widget.SubmitEvent); submitted {
 			k.press("enter")
+			k.echo = nil
 		}
 	}
 	k.sync()
@@ -168,7 +202,7 @@ func (k *Keyboard) Layout(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-					layout.Flexed(1, k.inputBox),
+					layout.Flexed(1, k.echoBox),
 					layout.Rigid(gap),
 					layout.Rigid(material.Button(k.th, &k.done, "Done").Layout),
 				)
@@ -185,17 +219,30 @@ func (k *Keyboard) Layout(gtx layout.Context) layout.Dimensions {
 					layout.Rigid(material.CheckBox(k.th, &k.win, "Win").Layout),
 				)
 			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+			layout.Rigid(k.inputBox),
 		)
 	})
 }
 
-func (k *Keyboard) inputBox(gtx layout.Context) layout.Dimensions {
+func (k *Keyboard) echoBox(gtx layout.Context) layout.Dimensions {
 	border := widget.Border{
 		Color:        color.NRGBA{R: 120, G: 120, B: 120, A: 255},
 		CornerRadius: unit.Dp(4),
 		Width:        unit.Dp(1),
 	}
 	return border.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.UniformInset(unit.Dp(8)).Layout(gtx, material.Editor(k.th, &k.editor, "Typing goes to your PC").Layout)
+		return layout.UniformInset(unit.Dp(8)).Layout(gtx, material.Body1(k.th, k.echoText()).Layout)
+	})
+}
+
+func (k *Keyboard) inputBox(gtx layout.Context) layout.Dimensions {
+	border := widget.Border{
+		Color:        color.NRGBA{R: 200, G: 200, B: 200, A: 255},
+		CornerRadius: unit.Dp(4),
+		Width:        unit.Dp(1),
+	}
+	return border.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.UniformInset(unit.Dp(4)).Layout(gtx, material.Editor(k.th, &k.editor, "").Layout)
 	})
 }
