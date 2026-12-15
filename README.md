@@ -1,0 +1,270 @@
+# Konnect
+
+Control your Windows PC from your Android phone, from anywhere. Your phone shows your PC screen, and you control it by touch, like using an iPad: tap to click, drag to scroll, pinch to zoom.
+
+Konnect has three parts, all written in Go:
+
+| Part | Where it runs | What it does |
+|---|---|---|
+| **Agent** | Your Windows PC | Captures the screen, and performs the taps and key presses it receives |
+| **Phone app** | Your Android phone | Shows the PC screen and turns touches into commands |
+| **Relay server** | A server both devices can reach (Render, a VPS, or your own PC) | Pairs your devices and connects them |
+
+## How it works
+
+The PC and the phone never connect to each other directly. Both connect **outward** to the relay server, which joins the two connections. Because of that, no router settings or port forwarding are needed, and the devices can be on different networks.
+
+1. The agent registers with the relay once and shows a **pairing code**.
+2. You type the code into the phone app. The relay checks it and gives the phone a signed token.
+3. The agent stays connected to the relay, waiting.
+4. When you open the app, the relay tells the agent a phone is calling, and the two connections are joined.
+5. Screen pictures flow to the phone, and your taps, scrolls and keys flow back.
+
+The relay's database stores only which devices are paired. Screen pictures and input pass through memory and are not saved.
+
+## Requirements
+
+- A **Windows PC** (the agent captures the screen with Windows-specific code)
+- An **Android phone**
+- [Go](https://go.dev/dl/) (the version in `go.mod`)
+- A relay server both devices can reach. For a quick test, your own PC on the same Wi-Fi works.
+- To build the phone app: JDK 17, the Android SDK (via Android Studio), and `adb`
+
+## Quick start (same Wi-Fi, for testing)
+
+Open three PowerShell windows in the project folder.
+
+**1. Start the relay server**
+
+```powershell
+$env:KONNECT_SECRET = "a-long-random-string-of-at-least-32-characters"
+go run ./cmd/server
+```
+
+**2. Start the agent**
+
+```powershell
+go run ./cmd/agent -server localhost:8080
+```
+
+It prints a pairing code such as `K7MQ-X2PA`.
+
+**3. Open the phone app**
+
+Install the app on your phone (see [Building the phone app](#building-the-phone-app)). In it, enter your PC's Wi-Fi address and port, for example `192.168.1.10:8080` (run `ipconfig` to find the address), then the pairing code, and tap **Pair and connect**.
+
+You can also try the app on your PC without a phone: `go run ./cmd/mobile`.
+
+## Using the app
+
+| Gesture | What it does |
+|---|---|
+| Tap | Click where you touched |
+| Two quick taps | Double-click |
+| One-finger drag | Scroll |
+| Press and hold, then let go | Right-click |
+| Press and hold, then drag | Drag and drop (move windows, select text) |
+| Two-finger tap | Right-click |
+| Pinch | Zoom the view on your phone (1x to 6x) |
+| Two fingers moving together | Pan around while zoomed in |
+
+**Toolbar**
+- **Keyboard** opens a bar with a typing line, **Esc**, **Tab**, and **Ctrl / Alt / Win** checkboxes. Tick a box, then type a letter for a shortcut such as Ctrl+C. Tap **Done** to close it.
+- **End** ends the session and returns to the connect screen.
+
+Zooming only changes what you see on the phone. It doesn't change the PC screen.
+
+## Deploying the relay to the internet
+
+To control your PC when the phone is on another network, put the relay on a machine with a public address. Always use `https`, or your screen and pairing token travel unencrypted.
+
+### Option A: Render
+
+1. Push the project to GitHub. Add `*.apk`, `*.exe` and `*.db` to `.gitignore`.
+2. On [Render](https://render.com), create a **Web Service** from your repository.
+3. Settings:
+   - Runtime: **Go**
+   - Build command: `go build -o konnect-server ./cmd/server`
+   - Start command: `./konnect-server`
+   - Health check path: `/healthz`
+4. Add these environment variables:
+
+   | Name | Value |
+   |---|---|
+   | `KONNECT_SECRET` | a long random string, at least 32 characters |
+   | `KONNECT_REGISTRATION_KEY` | another secret only you know (recommended) |
+   | `KONNECT_TRUST_PROXY` | `true` |
+   | `KONNECT_DB` | `/var/data/konnect.db`, if you attach a disk mounted at `/var/data` |
+
+5. Open `https://your-service.onrender.com/healthz`. You should see `{"status":"ok"}`.
+
+> **Free tier warning:** Render's free tier wipes the server's files on every restart, so the server forgets all pairings. The agent registers again by itself and prints a new pairing code, and you pair the phone again. A paid instance with a disk, or a small VPS, keeps pairings across restarts.
+
+### Option B: Your own VPS
+
+```powershell
+$env:GOOS = "linux"; $env:GOARCH = "amd64"
+go build -o konnect-server ./cmd/server
+Remove-Item Env:GOOS; Remove-Item Env:GOARCH
+```
+
+Copy `konnect-server` to the server and run it with the environment variables below. Put a reverse proxy such as Caddy in front of it for automatic HTTPS, and set `KONNECT_TRUST_PROXY=true`. Or give the server your own certificate with `KONNECT_TLS_CERT` and `KONNECT_TLS_KEY`.
+
+### Server settings
+
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `KONNECT_SECRET` | Yes | none | Signing key for tokens, at least 32 characters. Changing it unpairs every device. |
+| `KONNECT_ADDR` | No | `:8080` | Address to listen on |
+| `KONNECT_DB` | No | `konnect.db` | Path to the SQLite database |
+| `KONNECT_REGISTRATION_KEY` | No | none | If set, agents must supply it to register |
+| `KONNECT_TRUST_PROXY` | No | `false` | Set to `true` behind a reverse proxy so rate limits see real client addresses |
+| `KONNECT_TLS_CERT`, `KONNECT_TLS_KEY` | No | none | Certificate and key files for direct HTTPS |
+
+## Running the agent
+
+```powershell
+go run ./cmd/agent -server https://your-service.onrender.com -registration-key YOUR_KEY
+```
+
+| Flag | Meaning |
+|---|---|
+| `-server` | Relay address. Also read from `KONNECT_SERVER`. Default `localhost:8080`. |
+| `-registration-key` | Registration key, if the server requires one. Also read from `KONNECT_REGISTRATION_KEY`. |
+| `-name` | Name for this PC. Defaults to the computer name. |
+| `-credentials` | Where the agent saves its login. Default `%AppData%\konnect\agent.json`. |
+| `-pair` | Show a new pairing code at startup |
+| `-logfile` | Write messages to this file instead of the console. Use this when the agent runs hidden. |
+| `-code` | Print a new pairing code and exit. Safe to run while the agent is already running in the background. |
+
+While the agent runs, type `pair` and press Enter for a new pairing code. Codes work once and expire after 5 minutes. The agent reconnects by itself if the connection drops.
+
+### Starting the agent automatically
+
+The agent has to run inside your signed-in Windows session, because a normal Windows service can't capture the screen. This setup starts it hidden each time you sign in. It needs no administrator rights. Run it once, in PowerShell.
+
+1. Stop any copy that is already running, then build the agent into a permanent folder:
+
+   ```powershell
+   Stop-Process -Name konnect-agent -ErrorAction SilentlyContinue
+   mkdir C:\Konnect -Force
+   go build -o C:\Konnect\konnect-agent.exe ./cmd/agent
+   ```
+
+2. Run it once by hand so it registers, and pair your phone with the code it shows. Then close it:
+
+   ```powershell
+   C:\Konnect\konnect-agent.exe -server https://your-service.onrender.com -registration-key YOUR_KEY
+   ```
+
+3. Create a small launcher that starts it hidden, with its messages going to a log file. Edit the server address and key in the second line. If your server has no registration key, delete ` -registration-key YOUR_KEY` from that line.
+
+   ```powershell
+   $log = "$env:APPDATA\konnect\agent.log"
+   $line = 'CreateObject("Wscript.Shell").Run """C:\Konnect\konnect-agent.exe"" -server https://your-service.onrender.com -registration-key YOUR_KEY -logfile ""' + $log + '""", 0, False'
+   Set-Content -Path C:\Konnect\start-agent.vbs -Value $line -Encoding ASCII
+   ```
+
+4. Make Windows run the launcher at every sign-in:
+
+   ```powershell
+   Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "KonnectAgent" -Value 'wscript.exe "C:\Konnect\start-agent.vbs"'
+   ```
+
+5. Test it without restarting, then check the log:
+
+   ```powershell
+   wscript.exe C:\Konnect\start-agent.vbs
+   Get-Process konnect-agent
+   Get-Content "$env:APPDATA\konnect\agent.log" -Tail 20
+   ```
+
+   The log should say `connected to relay, waiting for your phone`. Finally sign out and back in, and check that `Get-Process konnect-agent` lists it.
+
+Things to know:
+- Only one agent can run at a time. If you start a second one by hand, it stops with "another Konnect agent is already running".
+- With the agent hidden, ask for a new pairing code with `C:\Konnect\konnect-agent.exe -server https://your-service.onrender.com -code`. The agent also writes any code it generates to the log file.
+- If the network or display isn't ready at sign-in, the agent waits and retries on its own.
+- To remove auto-start: `Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "KonnectAgent"`
+
+For the phone to reach your PC, the PC must be **on, signed in, awake and not locked**. On the lock screen the phone shows a blank screen. Set Sleep to Never while plugged in.
+
+## Building the phone app
+
+Install the packaging tool once:
+
+```powershell
+go install gioui.org/cmd/gogio@latest
+```
+
+Then, from the `cmd\mobile` folder, with your phone connected by USB and USB debugging on:
+
+```powershell
+& "$(go env GOPATH)\bin\gogio.exe" -target android -appid com.moen.konnect -name Konnect -icon ..\..\assets\icon.png -o konnect.apk .
+adb install -r konnect.apk
+```
+
+If installing fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, an older copy signed with a different key is on the phone. Remove it and install again:
+
+```powershell
+adb uninstall com.moen.konnect
+adb install konnect.apk
+```
+
+`gogio` needs JDK 17 and the Android SDK. Set the `ANDROID_HOME` environment variable to the SDK folder, normally `%LOCALAPPDATA%\Android\Sdk`.
+
+## Troubleshooting
+
+| Problem | What to try |
+|---|---|
+| "Invalid or expired code" | Type `pair` in the agent window for a fresh code and enter it right away. Codes work once, last 5 minutes, and are lost if the server restarts. Check the letters carefully, since codes never contain `I`, `O`, `0` or `1`. |
+| "This phone is no longer paired" | The server forgot the pairing (common on free hosting). Get a new code from the agent and pair again. |
+| "Your PC is offline" | The agent isn't running or can't reach the server. Check its window or the Task Scheduler task. |
+| Server exits with "signing secret is too short" | Set `KONNECT_SECRET` to at least 32 characters. |
+| Phone shows a blank or frozen screen | The PC is locked or asleep, or the agent was stopped. |
+| Scrolling feels backwards | Set `NaturalScroll: true` in the `input.Config` passed in `cmd/agent/main.go`. |
+| Lag when typing or scrolling | Move closer to the router, or use the 5 GHz band. The agent already limits how many pictures are in flight, so lag from a weak connection stays small. |
+| The first connection is slow | Free hosting may be waking up. Wait a minute and retry. |
+
+## Project layout
+
+```
+cmd/
+  agent/       PC agent: registers, shows the pairing code, serves sessions
+  mobile/      Phone app entry point
+  server/      Relay server entry point
+internal/
+  agent/
+    capture/   Screen capture, resizing and JPEG encoding
+    input/     Mouse and keyboard actions on the PC
+    session/   Runs one phone session: pictures, input, heartbeats
+  auth/        Tokens and pairing code helpers
+  mobile/
+    client/    Pairing, connecting, saved login
+    gestures/  Touch recognizer: taps, scrolls, drags, pinch
+    ui/        Connect screen, remote screen, keyboard
+  protocol/    The messages the devices exchange
+  server/
+    pairing/   One-time codes and rate limiting
+    signaling/ Tracks online agents and joins connections
+    store/     SQLite database of paired devices
+  transport/   WebSocket connection used by everything
+```
+
+The protocol version is `Version` in `internal/protocol/messages.go`. Rebuild the agent and the phone app together whenever it changes, because a different version is refused.
+
+## Security notes
+
+- Always use `https` for a server on the internet.
+- Keep `KONNECT_SECRET` and `KONNECT_REGISTRATION_KEY` private and out of Git.
+- The agent's saved login contains a token. Treat `agent.json` like a password.
+- Pairing attempts are rate limited, and codes work once.
+- Screen pictures and input are not end-to-end encrypted. They pass through the relay in readable form, so only use a relay you control.
+
+## Limitations
+
+- The agent works on Windows only.
+- It controls the main display only.
+- There is no sound, clipboard sharing or file transfer.
+- The PC has to be on, signed in, awake and unlocked.
+- Everything goes through the relay, so there is some extra delay compared with a direct connection.

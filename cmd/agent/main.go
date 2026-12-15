@@ -35,6 +35,7 @@ const (
 	minBackoff     = time.Second
 	maxBackoff     = 30 * time.Second
 	stableAfter    = 30 * time.Second
+	maxLogSize     = 1 << 20
 )
 
 var errUnauthorized = errors.New("unauthorized")
@@ -45,6 +46,8 @@ type options struct {
 	name            string
 	credsPath       string
 	forcePair       bool
+	logFile         string
+	printCode       bool
 }
 
 type credentials struct {
@@ -77,12 +80,28 @@ func run() error {
 		return err
 	}
 
+	if opts.printCode {
+		return printCode(opts, httpBase)
+	}
+
+	closeLog, err := setupLogging(opts.logFile)
+	if err != nil {
+		return err
+	}
+	defer closeLog()
+
+	release, err := acquireSingleInstance()
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	capturer, err := capture.New(capture.Config{})
+	capturer, err := waitForCapturer(ctx)
 	if err != nil {
-		return fmt.Errorf("screen capture: %w", err)
+		return err
 	}
 	injector := input.New(input.Config{})
 	defer injector.Release()
@@ -95,14 +114,14 @@ func run() error {
 		mgr:      session.NewManager(session.Config{}, capturer, injector),
 	}
 
-	fresh, err := a.ensureCredentials(ctx)
+	fresh, err := a.waitForCredentials(ctx)
 	if err != nil {
 		return err
 	}
 	if fresh || opts.forcePair {
 		a.announcePairing(ctx)
 	} else {
-		fmt.Println("Type \"pair\" and press Enter to get a new pairing code.")
+		fmt.Fprintln(console, "Type \"pair\" and press Enter to get a new pairing code.")
 	}
 	go a.watchStdin(ctx)
 
@@ -121,6 +140,8 @@ func parseFlags() options {
 	name := flag.String("name", hostname, "name shown for this PC")
 	creds := flag.String("credentials", defaultCredsPath(), "where to store this PC's credentials")
 	pair := flag.Bool("pair", false, "show a new pairing code at startup")
+	logFile := flag.String("logfile", "", "write messages to this file instead of the console")
+	code := flag.Bool("code", false, "print a new pairing code and exit, without starting the agent")
 	flag.Parse()
 
 	return options{
@@ -129,6 +150,8 @@ func parseFlags() options {
 		name:            *name,
 		credsPath:       *creds,
 		forcePair:       *pair,
+		logFile:         *logFile,
+		printCode:       *code,
 	}
 }
 
@@ -179,25 +202,36 @@ func (a *agent) register(ctx context.Context) error {
 	return nil
 }
 
-func (a *agent) announcePairing(ctx context.Context) {
-	var out struct {
-		Code      string `json:"code"`
-		ExpiresIn int    `json:"expires_in"`
-	}
+type pairingCode struct {
+	Code      string `json:"code"`
+	ExpiresIn int    `json:"expires_in"`
+}
+
+func (a *agent) requestPairingCode(ctx context.Context) (pairingCode, error) {
+	var out pairingCode
 	headers := map[string]string{"Authorization": "Bearer " + a.token()}
-	if err := a.post(ctx, "/api/agent/pairing-code", nil, &out, headers); err != nil {
+	err := a.post(ctx, "/api/agent/pairing-code", nil, &out, headers)
+	return out, err
+}
+
+func (a *agent) announcePairing(ctx context.Context) {
+	code, err := a.requestPairingCode(ctx)
+	if err != nil {
 		log.Printf("could not get a pairing code: %v", err)
 		return
 	}
+	printBanner(console, code)
+}
 
-	minutes := (out.ExpiresIn + 59) / 60
-	fmt.Println()
-	fmt.Println("==============================================")
-	fmt.Printf("  Pairing code:  %s\n", out.Code)
-	fmt.Printf("  Valid for about %d minute(s), works once.\n", minutes)
-	fmt.Println("  Enter it in the Konnect app on your phone.")
-	fmt.Println("==============================================")
-	fmt.Println()
+func printBanner(w io.Writer, code pairingCode) {
+	minutes := (code.ExpiresIn + 59) / 60
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "==============================================")
+	fmt.Fprintf(w, "  Pairing code:  %s\n", code.Code)
+	fmt.Fprintf(w, "  Valid for about %d minute(s), works once.\n", minutes)
+	fmt.Fprintln(w, "  Enter it in the Konnect app on your phone.")
+	fmt.Fprintln(w, "==============================================")
+	fmt.Fprintln(w)
 }
 
 func (a *agent) watchStdin(ctx context.Context) {
@@ -429,4 +463,93 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+var console io.Writer = os.Stdout
+
+func setupLogging(path string) (func(), error) {
+	if path == "" {
+		return func() {}, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if info, err := os.Stat(path); err == nil && info.Size() > maxLogSize {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flags, 0o600)
+	if err != nil {
+		return nil, err
+	}
+
+	log.SetOutput(f)
+	console = f
+	return func() { f.Close() }, nil
+}
+
+func printCode(opts options, httpBase string) error {
+	creds, err := loadCredentials(opts.credsPath)
+	if err != nil || creds.AgentToken == "" || creds.Server != httpBase {
+		return errors.New("this PC is not registered with that server yet; start the agent once first")
+	}
+
+	a := &agent{
+		opts:     opts,
+		httpBase: httpBase,
+		http:     &http.Client{Timeout: 15 * time.Second},
+		creds:    creds,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	code, err := a.requestPairingCode(ctx)
+	if err != nil {
+		if errors.Is(err, errUnauthorized) {
+			return errors.New("the server no longer knows this PC; the agent registers again on its own, so wait a moment and run this again")
+		}
+		return err
+	}
+	printBanner(os.Stdout, code)
+	return nil
+}
+
+func waitForCapturer(ctx context.Context) (*capture.Capturer, error) {
+	delay := time.Second
+	for {
+		c, err := capture.New(capture.Config{})
+		if err == nil {
+			return c, nil
+		}
+		log.Printf("screen capture is not ready yet: %v", err)
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, 15*time.Second)
+	}
+}
+
+func (a *agent) waitForCredentials(ctx context.Context) (bool, error) {
+	delay := minBackoff
+	for {
+		fresh, err := a.ensureCredentials(ctx)
+		if err == nil {
+			return fresh, nil
+		}
+		if errors.Is(err, errUnauthorized) {
+			return false, err
+		}
+		log.Printf("%v; trying again in %s", err, delay)
+
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, maxBackoff)
+	}
 }
