@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"image/color"
 	"strings"
 
 	"gioui.org/io/key"
@@ -204,15 +203,15 @@ func (k *Keyboard) Layout(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Flexed(1, k.echoBox),
 					layout.Rigid(gap),
-					layout.Rigid(material.Button(k.th, &k.done, "Done").Layout),
+					layout.Rigid(primaryButton(k.th, &k.done, "Done").Layout),
 				)
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(material.Button(k.th, &k.esc, "Esc").Layout),
+					layout.Rigid(secondaryButton(k.th, &k.esc, "Esc").Layout),
 					layout.Rigid(gap),
-					layout.Rigid(material.Button(k.th, &k.tab, "Tab").Layout),
+					layout.Rigid(secondaryButton(k.th, &k.tab, "Tab").Layout),
 					layout.Rigid(gap),
 					layout.Rigid(material.CheckBox(k.th, &k.ctrl, "Ctrl").Layout),
 					layout.Rigid(material.CheckBox(k.th, &k.alt, "Alt").Layout),
@@ -226,23 +225,13 @@ func (k *Keyboard) Layout(gtx layout.Context) layout.Dimensions {
 }
 
 func (k *Keyboard) echoBox(gtx layout.Context) layout.Dimensions {
-	border := widget.Border{
-		Color:        color.NRGBA{R: 120, G: 120, B: 120, A: 255},
-		CornerRadius: unit.Dp(4),
-		Width:        unit.Dp(1),
-	}
-	return border.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.UniformInset(unit.Dp(8)).Layout(gtx, material.Body1(k.th, k.echoText()).Layout)
+	gtx.Constraints.Min.X = gtx.Constraints.Max.X
+	return panel(gtx, colorSurface, colorBorder, unit.Dp(12), unit.Dp(1), func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+		return layout.UniformInset(unit.Dp(12)).Layout(gtx, material.Body1(k.th, k.echoText()).Layout)
 	})
 }
 
 func (k *Keyboard) inputBox(gtx layout.Context) layout.Dimensions {
-	border := widget.Border{
-		Color:        color.NRGBA{R: 200, G: 200, B: 200, A: 255},
-		CornerRadius: unit.Dp(4),
-		Width:        unit.Dp(1),
-	}
-	return border.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.UniformInset(unit.Dp(4)).Layout(gtx, material.Editor(k.th, &k.editor, "").Layout)
-	})
+	return styledEditor(gtx, k.th, &k.editor, "")
 }

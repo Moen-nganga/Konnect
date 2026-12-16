@@ -1,7 +1,6 @@
 package main
 
 import (
-	"image/color"
 	"log"
 	"os"
 	"path/filepath"
@@ -10,9 +9,7 @@ import (
 	"gioui.org/app"
 	"gioui.org/layout"
 	"gioui.org/op"
-	"gioui.org/op/paint"
 	"gioui.org/unit"
-	"gioui.org/widget/material"
 
 	"github.com/Moen-nganga/konnect/internal/mobile/ui"
 )
@@ -31,7 +28,7 @@ func main() {
 }
 
 func run(w *app.Window) error {
-	th := material.NewTheme()
+	th := ui.NewTheme()
 	dir := dataDir()
 
 	var (
@@ -58,7 +55,7 @@ func run(w *app.Window) error {
 			return e.Err
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
-			paint.Fill(gtx.Ops, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+			ui.FillBackground(gtx)
 
 			if remote == nil {
 				if c := connect.TakeClient(); c != nil {

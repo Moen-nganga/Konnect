@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"errors"
-	"image/color"
 	"strings"
 	"sync"
 	"time"
@@ -26,12 +25,14 @@ type ConnectScreen struct {
 	win     *app.Window
 	th      *material.Theme
 	dataDir string
+	menu    *Menu
 
 	server     widget.Editor
 	code       widget.Editor
 	pairBtn    widget.Clickable
 	connectBtn widget.Clickable
 	forgetBtn  widget.Clickable
+	scroll     widget.List
 
 	mu       sync.Mutex
 	status   string
@@ -42,9 +43,10 @@ type ConnectScreen struct {
 }
 
 func NewConnectScreen(win *app.Window, th *material.Theme, dataDir string) *ConnectScreen {
-	s := &ConnectScreen{win: win, th: th, dataDir: dataDir}
+	s := &ConnectScreen{win: win, th: th, dataDir: dataDir, menu: NewMenu(th)}
 	s.server.SingleLine = true
 	s.code.SingleLine = true
+	s.scroll.Axis = layout.Vertical
 
 	if creds, err := client.LoadCredentials(dataDir); err == nil {
 		s.saved = creds
@@ -166,12 +168,17 @@ func (s *ConnectScreen) forget() {
 }
 
 func (s *ConnectScreen) Layout(gtx layout.Context) layout.Dimensions {
+	s.menu.handleBack(gtx)
+	if dims, ok := s.menu.LayoutPage(gtx); ok {
+		return dims
+	}
+
 	pairClicked := s.pairBtn.Clicked(gtx)
 	connectClicked := s.connectBtn.Clicked(gtx)
 	forgetClicked := s.forgetBtn.Clicked(gtx)
 
 	status, busy, hasSaved := s.snapshot()
-	if !busy {
+	if !busy && !s.menu.open {
 		switch {
 		case pairClicked:
 			s.pair()
@@ -182,46 +189,74 @@ func (s *ConnectScreen) Layout(gtx layout.Context) layout.Dimensions {
 		}
 	}
 
-	gap := layout.Spacer{Height: unit.Dp(10)}.Layout
-
-	children := []layout.FlexChild{
-		layout.Rigid(material.H5(s.th, "Konnect").Layout),
-		layout.Rigid(gap),
-		layout.Rigid(material.Body2(s.th, "Server address").Layout),
-		layout.Rigid(s.editorBox(&s.server, "192.168.1.10:8080")),
-		layout.Rigid(gap),
-		layout.Rigid(material.Body2(s.th, "Pairing code").Layout),
-		layout.Rigid(s.editorBox(&s.code, "K7MQ-X2PA")),
-		layout.Rigid(gap),
-		layout.Rigid(material.Button(s.th, &s.pairBtn, "Pair and connect").Layout),
-	}
-	if hasSaved {
-		children = append(children,
-			layout.Rigid(gap),
-			layout.Rigid(material.Button(s.th, &s.connectBtn, "Connect to saved PC").Layout),
-			layout.Rigid(gap),
-			layout.Rigid(material.Button(s.th, &s.forgetBtn, "Forget this PC").Layout),
+	size := gtx.Constraints.Max
+	layout.UniformInset(unit.Dp(16)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(s.menu.Button),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return material.List(s.th, &s.scroll).Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+					return s.content(gtx, status, hasSaved)
+				})
+			}),
 		)
-	}
-	children = append(children,
-		layout.Rigid(gap),
-		layout.Rigid(material.Body1(s.th, status).Layout),
-	)
-
-	return layout.UniformInset(unit.Dp(16)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 	})
+	s.menu.LayoutDrawer(gtx)
+
+	return layout.Dimensions{Size: size}
 }
 
-func (s *ConnectScreen) editorBox(ed *widget.Editor, hint string) layout.Widget {
-	return func(gtx layout.Context) layout.Dimensions {
-		border := widget.Border{
-			Color:        color.NRGBA{R: 120, G: 120, B: 120, A: 255},
-			CornerRadius: unit.Dp(4),
-			Width:        unit.Dp(1),
-		}
-		return border.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return layout.UniformInset(unit.Dp(8)).Layout(gtx, material.Editor(s.th, ed, hint).Layout)
+func (s *ConnectScreen) content(gtx layout.Context, status string, hasSaved bool) layout.Dimensions {
+	title := material.H4(s.th, "Konnect")
+	subtitle := material.Body1(s.th, "Control your PC from anywhere")
+	subtitle.Color = colorMuted
+
+	statusLabel := material.Body2(s.th, status)
+	statusLabel.Color = colorMuted
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		gap(12),
+		layout.Rigid(title.Layout),
+		layout.Rigid(subtitle.Layout),
+		gap(28),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return s.card(gtx, hasSaved)
+		}),
+		gap(16),
+		layout.Rigid(statusLabel.Layout),
+		gap(24),
+	)
+}
+
+func (s *ConnectScreen) card(gtx layout.Context, hasSaved bool) layout.Dimensions {
+	gtx.Constraints.Min.X = gtx.Constraints.Max.X
+
+	return panel(gtx, colorSurface, colorBorder, unit.Dp(20), unit.Dp(1), func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+		return layout.UniformInset(unit.Dp(20)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			children := []layout.FlexChild{
+				layout.Rigid(caption(s.th, "SERVER ADDRESS")),
+				gap(8),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return styledEditor(gtx, s.th, &s.server, "192.168.1.10:8080")
+				}),
+				gap(18),
+				layout.Rigid(caption(s.th, "PAIRING CODE")),
+				gap(8),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return styledEditor(gtx, s.th, &s.code, "K7MQ-X2PA")
+				}),
+				gap(22),
+				layout.Rigid(fill(primaryButton(s.th, &s.pairBtn, "Pair and connect").Layout)),
+			}
+			if hasSaved {
+				children = append(children,
+					gap(14),
+					layout.Rigid(fill(secondaryButton(s.th, &s.connectBtn, "Connect to saved PC").Layout)),
+					gap(10),
+					layout.Rigid(fill(secondaryButton(s.th, &s.forgetBtn, "Forget this PC").Layout)),
+				)
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 		})
-	}
+	})
 }

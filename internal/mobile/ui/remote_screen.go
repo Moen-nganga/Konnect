@@ -160,11 +160,11 @@ func (r *RemoteScreen) layoutToolbar(gtx layout.Context) layout.Dimensions {
 
 	return layout.UniformInset(unit.Dp(4)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(material.Button(r.th, &r.keyboardBtn, "Keyboard").Layout),
+			layout.Rigid(secondaryButton(r.th, &r.keyboardBtn, "Keyboard").Layout),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, material.Body2(r.th, notice).Layout)
 			}),
-			layout.Rigid(material.Button(r.th, &r.endBtn, "End").Layout),
+			layout.Rigid(dangerButton(r.th, &r.endBtn, "End").Layout),
 		)
 	})
 }
