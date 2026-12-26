@@ -8,19 +8,19 @@ Konnect has three parts, all written in Go:
 |---|---|---|
 | **Agent** | Your Windows PC | Captures the screen, and performs the taps and key presses it receives |
 | **Phone app** | Your Android phone | Shows the PC screen and turns touches into commands |
-| **Relay server** | A server both devices can reach (Render, a VPS, or your own PC) | Pairs your devices and connects them |
+| **Relay server** | A server both devices can reach (Render, a VPS, or your own PC) | Checks your password and connects your devices |
 
 ## How it works
 
 The PC and the phone never connect to each other directly. Both connect **outward** to the relay server, which joins the two connections. Because of that, no router settings or port forwarding are needed, and the devices can be on different networks.
 
-1. The agent registers with the relay once and shows a **pairing code**.
-2. You type the code into the phone app. The relay checks it and gives the phone a signed token.
+1. The agent registers with the relay once, using a **PC name** and a **password** that you choose.
+2. In the phone app you sign in with the same PC name and password. The relay checks them and gives the phone a signed token, so later connections need no password.
 3. The agent stays connected to the relay, waiting.
 4. When you open the app, the relay tells the agent a phone is calling, and the two connections are joined.
 5. Screen pictures flow to the phone, and your taps, scrolls and keys flow back.
 
-The relay's database stores only which devices are paired. Screen pictures and input pass through memory and are not saved.
+The relay's database stores only the registered devices and a salted hash of each PC's password, never the password itself. Screen pictures and input pass through memory and are not saved.
 
 ## Requirements
 
@@ -47,11 +47,11 @@ go run ./cmd/server
 go run ./cmd/agent -server localhost:8080
 ```
 
-It prints a pairing code such as `K7MQ-X2PA`.
+The first time, it asks you to choose a password for the PC (at least 8 characters) and register it under the PC name, which defaults to your computer name. You can pick another name with `-name`.
 
 **3. Open the phone app**
 
-Install the app on your phone (see [Building the phone app](#building-the-phone-app)). In it, enter your PC's Wi-Fi address and port, for example `192.168.1.10:8080` (run `ipconfig` to find the address), then the pairing code, and tap **Pair and connect**.
+Install the app on your phone (see [Building the phone app](#building-the-phone-app)). In it, enter your PC's Wi-Fi address and port, for example `192.168.1.10:8080` (run `ipconfig` to find the address), then the PC name and the password, and tap **Sign in**.
 
 You can also try the app on your PC without a phone: `go run ./cmd/mobile`.
 
@@ -76,7 +76,7 @@ Zooming only changes what you see on the phone. It doesn't change the PC screen.
 
 ## Deploying the relay to the internet
 
-To control your PC when the phone is on another network, put the relay on a machine with a public address. Always use `https`, or your screen and pairing token travel unencrypted.
+To control your PC when the phone is on another network, put the relay on a machine with a public address. Always use `https`, or your screen and sign-in token travel unencrypted.
 
 ### Option A: Render
 
@@ -98,7 +98,7 @@ To control your PC when the phone is on another network, put the relay on a mach
 
 5. Open `https://your-service.onrender.com/healthz`. You should see `{"status":"ok"}`.
 
-> **Free tier warning:** Render's free tier wipes the server's files on every restart, so the server forgets all pairings. The agent registers again by itself and prints a new pairing code, and you pair the phone again. A paid instance with a disk, or a small VPS, keeps pairings across restarts.
+> **Free tier note:** Render's free tier wipes the server's files on every restart, so the server forgets which devices exist. The agent notices and registers again by itself, using the password it saved on your PC, so you only need to sign in on the phone again with the same PC name and password. A paid instance with a disk, or a small VPS, keeps everything across restarts.
 
 ### Option B: Your own VPS
 
@@ -114,7 +114,7 @@ Copy `konnect-server` to the server and run it with the environment variables be
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `KONNECT_SECRET` | Yes | none | Signing key for tokens, at least 32 characters. Changing it unpairs every device. |
+| `KONNECT_SECRET` | Yes | none | Signing key for tokens, at least 32 characters. Changing it signs out every device. |
 | `KONNECT_ADDR` | No | `:8080` | Address to listen on |
 | `KONNECT_DB` | No | `konnect.db` | Path to the SQLite database |
 | `KONNECT_REGISTRATION_KEY` | No | none | If set, agents must supply it to register |
@@ -131,13 +131,12 @@ go run ./cmd/agent -server https://your-service.onrender.com -registration-key Y
 |---|---|
 | `-server` | Relay address. Also read from `KONNECT_SERVER`. Default `localhost:8080`. |
 | `-registration-key` | Registration key, if the server requires one. Also read from `KONNECT_REGISTRATION_KEY`. |
-| `-name` | Name for this PC. Defaults to the computer name. |
+| `-name` | The PC name you sign in with on the phone. Defaults to your computer name. Use 3 to 32 characters: letters, numbers, dots, dashes and underscores. |
 | `-credentials` | Where the agent saves its login. Default `%AppData%\konnect\agent.json`. |
-| `-pair` | Show a new pairing code at startup |
+| `-password` | Password for this PC. Also read from `KONNECT_PASSWORD`. If left out, the agent asks for it on the first run. |
 | `-logfile` | Write messages to this file instead of the console. Use this when the agent runs hidden. |
-| `-code` | Print a new pairing code and exit. Safe to run while the agent is already running in the background. |
 
-While the agent runs, type `pair` and press Enter for a new pairing code. Codes work once and expire after 5 minutes. The agent reconnects by itself if the connection drops.
+The agent saves its login in `agent.json`, including the password, so it can register again by itself if the server forgets it. Keep that file private. The agent reconnects on its own if the connection drops.
 
 ### Starting the agent automatically
 
@@ -151,7 +150,7 @@ The agent has to run inside your signed-in Windows session, because a normal Win
    go build -o C:\Konnect\konnect-agent.exe ./cmd/agent
    ```
 
-2. Run it once by hand so it registers, and pair your phone with the code it shows. Then close it:
+2. Run it once by hand so it registers and asks you to choose a password. Remember the PC name and password, because you sign in with them on the phone. Then close it:
 
    ```powershell
    C:\Konnect\konnect-agent.exe -server https://your-service.onrender.com -registration-key YOUR_KEY
@@ -183,7 +182,7 @@ The agent has to run inside your signed-in Windows session, because a normal Win
 
 Things to know:
 - Only one agent can run at a time. If you start a second one by hand, it stops with "another Konnect agent is already running".
-- With the agent hidden, ask for a new pairing code with `C:\Konnect\konnect-agent.exe -server https://your-service.onrender.com -code`. The agent also writes any code it generates to the log file.
+- If you ever want to change the password, register under a new PC name with `-name`, and sign in with that name on the phone.
 - If the network or display isn't ready at sign-in, the agent waits and retries on its own.
 - To remove auto-start: `Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "KonnectAgent"`
 
@@ -217,8 +216,8 @@ adb install konnect.apk
 
 | Problem | What to try |
 |---|---|
-| "Invalid or expired code" | Type `pair` in the agent window for a fresh code and enter it right away. Codes work once, last 5 minutes, and are lost if the server restarts. Check the letters carefully, since codes never contain `I`, `O`, `0` or `1`. |
-| "This phone is no longer paired" | The server forgot the pairing (common on free hosting). Get a new code from the agent and pair again. |
+| "Wrong PC name or password" | Check the PC name (not case sensitive) and the password. After 10 wrong attempts for the same name, sign-in is paused for 5 minutes. |
+| "Your sign-in has expired" | The server forgot this phone, or the token ran out. Sign in again with your PC name and password. |
 | "Your PC is offline" | The agent isn't running or can't reach the server. Check its window or the Task Scheduler task. |
 | Server exits with "signing secret is too short" | Set `KONNECT_SECRET` to at least 32 characters. |
 | Phone shows a blank or frozen screen | The PC is locked or asleep, or the agent was stopped. |
@@ -230,7 +229,7 @@ adb install konnect.apk
 
 ```
 cmd/
-  agent/       PC agent: registers, shows the pairing code, serves sessions
+  agent/       PC agent: registers with a name and password, serves sessions
   mobile/      Phone app entry point
   server/      Relay server entry point
 internal/
@@ -238,16 +237,16 @@ internal/
     capture/   Screen capture, resizing and JPEG encoding
     input/     Mouse and keyboard actions on the PC
     session/   Runs one phone session: pictures, input, heartbeats
-  auth/        Tokens and pairing code helpers
+  auth/        Tokens and password helpers
   mobile/
-    client/    Pairing, connecting, saved login
+    client/    Sign-in, connecting, saved login
     gestures/  Touch recognizer: taps, scrolls, drags, pinch
     ui/        Connect screen, remote screen, keyboard
   protocol/    The messages the devices exchange
   server/
-    pairing/   One-time codes and rate limiting
+    pairing/   Rate limiting
     signaling/ Tracks online agents and joins connections
-    store/     SQLite database of paired devices
+    store/     SQLite database of registered devices
   transport/   WebSocket connection used by everything
 ```
 
@@ -258,7 +257,7 @@ The protocol version is `Version` in `internal/protocol/messages.go`. Rebuild th
 - Always use `https` for a server on the internet.
 - Keep `KONNECT_SECRET` and `KONNECT_REGISTRATION_KEY` private and out of Git.
 - The agent's saved login contains a token. Treat `agent.json` like a password.
-- Pairing attempts are rate limited, and codes work once.
+- Sign-in attempts are rate limited per address and per PC name, and passwords are stored only as salted hashes.
 - Screen pictures and input are not end-to-end encrypted. They pass through the relay in readable form, so only use a relay you control.
 
 ## Limitations

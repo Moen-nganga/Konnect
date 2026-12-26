@@ -23,11 +23,11 @@ var privacyDocument = document{
 		},
 		{
 			Heading: "2. What is stored on your phone",
-			Body:    "The app saves the server address you enter and a pairing token that the server gives your phone when you pair. They are kept in the app's private storage and are used only to reconnect to your PC. Tap \"Forget this PC\" or uninstall the app to delete them.",
+			Body:    "The app saves the server address you enter, your PC name, and a sign-in token that the server gives your phone when you sign in. Your password is not saved on the phone. These are kept in the app's private storage and are used only to reconnect to your PC. Tap \"Forget this PC\" or uninstall the app to delete them.",
 		},
 		{
 			Heading: "3. What the relay server stores",
-			Body:    "The relay server that connects your phone and your PC keeps a small database of paired devices. For each device it stores a random identifier, a name such as \"phone\" or your computer name, a one-way hash of the device token, the date it was created, and whether it has been revoked. Pairing codes are held in memory only, work once, and expire after five minutes.",
+			Body:    "The relay server that connects your phone and your PC keeps a small database of devices. For each device it stores a random identifier, a name (your PC name, or \"phone\"), a one-way hash of the device token, the date it was created, and whether it has been revoked. For each PC it also stores a salted one-way hash of the password you chose, never the password itself.",
 		},
 		{
 			Heading: "4. Your screen and your input",
@@ -43,7 +43,7 @@ var privacyDocument = document{
 		},
 		{
 			Heading: "7. Security",
-			Body:    "Pairing tokens are signed and expire, pairing attempts are rate limited, and each code works only once. No system can be made perfectly secure, so keep your pairing codes and server secrets private.",
+			Body:    "Sign-in tokens are signed and expire, sign-in attempts are rate limited, and passwords are stored only as salted hashes. No system can be made perfectly secure, so choose a strong password and keep your server secrets private.",
 		},
 		{
 			Heading: "8. Your choices",
@@ -56,6 +56,10 @@ var privacyDocument = document{
 		{
 			Heading: "10. Changes",
 			Body:    "We may update this policy. The latest version is always available from the menu in the app, with its date at the top.",
+		},
+		{
+			Heading: "11. Contact",
+			Body:    "Questions about privacy can be sent to " + supportEmail + ".",
 		},
 	},
 }
@@ -74,7 +78,7 @@ var termsDocument = document{
 		},
 		{
 			Heading: "3. Your responsibilities",
-			Body:    "Only connect to computers that you own or have clear permission to control. Keep your pairing codes, tokens and server secrets private. You are responsible for everything done through your paired devices.",
+			Body:    "Only connect to computers that you own or have clear permission to control. Keep your password, tokens and server secrets private. You are responsible for everything done through your paired devices.",
 		},
 		{
 			Heading: "4. Acceptable use",
@@ -103,6 +107,10 @@ var termsDocument = document{
 		{
 			Heading: "10. Changes to these terms",
 			Body:    "We may update these terms. Continuing to use the app after an update means you accept the new terms.",
+		},
+		{
+			Heading: "11. Contact",
+			Body:    "Questions about these terms can be sent to " + supportEmail + ".",
 		},
 	},
 }

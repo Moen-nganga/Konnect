@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -20,7 +21,8 @@ CREATE TABLE IF NOT EXISTS devices (
 	agent_id   TEXT NOT NULL DEFAULT '',
 	token_hash TEXT NOT NULL,
 	created_at INTEGER NOT NULL,
-	revoked    INTEGER NOT NULL DEFAULT 0
+	revoked    INTEGER NOT NULL DEFAULT 0,
+	password_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_devices_agent ON devices(agent_id);
 `
@@ -31,6 +33,7 @@ type Device struct {
 	Name      string
 	AgentID   string
 	TokenHash string
+	PasswordHash string
 	CreatedAt time.Time
 	Revoked   bool
 }
@@ -54,6 +57,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE devices ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		db.Close()
+		return nil, fmt.Errorf("store: migrate: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -66,23 +73,22 @@ func (s *Store) Create(ctx context.Context, d Device) error {
 		d.CreatedAt = time.Now()
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO devices (id, role, name, agent_id, token_hash, created_at, revoked)
-		 VALUES (?, ?, ?, ?, ?, ?, 0)`,
-		d.ID, d.Role, d.Name, d.AgentID, d.TokenHash, d.CreatedAt.Unix(),
+		`INSERT INTO devices (id, role, name, agent_id, token_hash, password_hash, created_at, revoked)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+		d.ID, d.Role, d.Name, d.AgentID, d.TokenHash, d.PasswordHash, d.CreatedAt.Unix(),
 	)
 	return err
 }
 
-func (s *Store) Get(ctx context.Context, id string) (Device, error) {
+const deviceColumns = `id, role, name, agent_id, token_hash, password_hash, created_at, revoked`
+
+func scanDevice(row *sql.Row) (Device, error) {
 	var (
 		d       Device
 		created int64
 		revoked int
 	)
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, role, name, agent_id, token_hash, created_at, revoked
-		 FROM devices WHERE id = ?`, id,
-	).Scan(&d.ID, &d.Role, &d.Name, &d.AgentID, &d.TokenHash, &created, &revoked)
+	err := row.Scan(&d.ID, &d.Role, &d.Name, &d.AgentID, &d.TokenHash, &d.PasswordHash, &created, &revoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Device{}, ErrNotFound
 	}
@@ -92,6 +98,32 @@ func (s *Store) Get(ctx context.Context, id string) (Device, error) {
 	d.CreatedAt = time.Unix(created, 0)
 	d.Revoked = revoked != 0
 	return d, nil
+}
+
+func (s *Store) Get(ctx context.Context, id string) (Device, error) {
+	return scanDevice(s.db.QueryRowContext(ctx,
+		`SELECT `+deviceColumns+` FROM devices WHERE id = ?`, id))
+}
+
+func (s *Store) GetAgentByName(ctx context.Context, name string) (Device, error) {
+	return scanDevice(s.db.QueryRowContext(ctx,
+		`SELECT `+deviceColumns+` FROM devices WHERE role = 'agent' AND name = ?
+		 ORDER BY created_at DESC LIMIT 1`, name))
+}
+
+func (s *Store) UpdateTokenHash(ctx context.Context, id, tokenHash string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE devices SET token_hash = ? WHERE id = ?`, tokenHash, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) Revoke(ctx context.Context, id string) error {

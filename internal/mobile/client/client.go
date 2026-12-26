@@ -42,6 +42,7 @@ var httpClient = &http.Client{Timeout: 15 * time.Second}
 
 type Credentials struct {
 	Server   string
+	Name     string
 	Token    string
 	AgentID  string
 	DeviceID string
@@ -68,17 +69,22 @@ type Client struct {
 	ScreenHeight int
 }
 
-func Pair(ctx context.Context, server, code, deviceName string) (Credentials, error) {
+func Login(ctx context.Context, server, name, password, deviceName string) (Credentials, error) {
 	httpBase, _, err := endpoints(server)
 	if err != nil {
 		return Credentials{}, err
 	}
+	name = strings.ToLower(strings.TrimSpace(name))
 
-	body, err := json.Marshal(map[string]string{"code": code, "device_name": deviceName})
+	body, err := json.Marshal(map[string]string{
+		"name":        name,
+		"password":    password,
+		"device_name": deviceName,
+	})
 	if err != nil {
 		return Credentials{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpBase+"/api/pair", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, httpBase+"/api/login", bytes.NewReader(body))
 	if err != nil {
 		return Credentials{}, err
 	}
@@ -107,6 +113,7 @@ func Pair(ctx context.Context, server, code, deviceName string) (Credentials, er
 	}
 	return Credentials{
 		Server:   server,
+		Name:     name,
 		Token:    out.PhoneToken,
 		AgentID:  out.AgentID,
 		DeviceID: out.DeviceID,

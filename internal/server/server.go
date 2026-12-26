@@ -6,7 +6,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -30,7 +32,6 @@ type Config struct {
 	Store           *store.Store
 	Tokens          *auth.TokenManager
 	Hub             *signaling.Hub
-	Pairing         *pairing.Service
 	AgentTokenTTL   time.Duration
 	PhoneTokenTTL   time.Duration
 	RegistrationKey string
@@ -43,11 +44,14 @@ type Server struct {
 	registerLim *pairing.Limiter
 	pairLim     *pairing.Limiter
 	globalLim   *pairing.Limiter
+	nameLim     *pairing.Limiter
+	regMu       sync.Mutex
+	dummyHash   string
 }
 
 func New(cfg Config) (*Server, error) {
-	if cfg.Store == nil || cfg.Tokens == nil || cfg.Hub == nil || cfg.Pairing == nil {
-		return nil, errors.New("server: store, tokens, hub and pairing are required")
+	if cfg.Store == nil || cfg.Tokens == nil || cfg.Hub == nil {
+		return nil, errors.New("server: store, tokens and hub are required")
 	}
 	if cfg.AgentTokenTTL <= 0 {
 		cfg.AgentTokenTTL = DefaultAgentTokenTTL
@@ -55,14 +59,21 @@ func New(cfg Config) (*Server, error) {
 	if cfg.PhoneTokenTTL <= 0 {
 		cfg.PhoneTokenTTL = DefaultPhoneTokenTTL
 	}
+	dummy, err := auth.HashPassword("konnect-timing-placeholder")
+	if err != nil {
+		return nil, err
+	}
+
 	return &Server{
-		cfg: cfg,
+		cfg:       cfg,
+		dummyHash: dummy,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 64 * 1024,
 			CheckOrigin:     func(*http.Request) bool { return true },
 		},
-		registerLim: pairing.NewLimiter(5, time.Hour),
+		registerLim: pairing.NewLimiter(20, time.Hour),
+		nameLim:     pairing.NewLimiter(10, 5*time.Minute),
 		pairLim:     pairing.NewLimiter(10, time.Minute),
 		globalLim:   pairing.NewLimiter(60, time.Minute),
 	}, nil
@@ -74,12 +85,19 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("POST /api/agent/register", s.handleRegister)
-	mux.HandleFunc("POST /api/agent/pairing-code", s.handlePairingCode)
-	mux.HandleFunc("POST /api/pair", s.handlePair)
+	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("GET /ws/agent/control", s.handleAgentControl)
 	mux.HandleFunc("GET /ws/agent/session/{id}", s.handleAgentSession)
 	mux.HandleFunc("GET /ws/phone", s.handlePhone)
 	return mux
+}
+
+var namePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$`)
+
+const nameRules = "PC name must be 3 to 32 characters: letters, numbers, dots, dashes or underscores"
+
+func normalizeName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -97,60 +115,95 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Name string `json:"name"`
+		Name     string `json:"name"`
+		Password string `json:"password"`
 	}
-	if err := decodeJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 
-	id := auth.NewID()
-	token, err := s.cfg.Tokens.Issue(auth.RoleAgent, id, "", s.cfg.AgentTokenTTL)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not issue token")
+	name := normalizeName(req.Name)
+	if !namePattern.MatchString(name) {
+		writeError(w, http.StatusBadRequest, nameRules)
+		return
+	}
+	if err := auth.ValidatePassword(req.Password); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	err = s.cfg.Store.Create(r.Context(), store.Device{
-		ID:        id,
-		Role:      string(auth.RoleAgent),
-		Name:      nameOr(req.Name, "pc"),
-		TokenHash: auth.HashSecret(token),
-	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "could not save device")
+	key := "name:" + name
+	if s.nameLim.Blocked(key) {
+		writeError(w, http.StatusTooManyRequests, "too many wrong attempts, try again in a few minutes")
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]string{
-		"device_id":   id,
-		"agent_token": token,
-	})
+	s.regMu.Lock()
+	defer s.regMu.Unlock()
+
+	existing, err := s.cfg.Store.GetAgentByName(r.Context(), name)
+	switch {
+	case err == nil:
+		if existing.Revoked || !auth.CheckPassword(existing.PasswordHash, req.Password) {
+			s.nameLim.Record(key)
+			writeError(w, http.StatusUnauthorized, "that PC name is already taken, or the password is wrong")
+			return
+		}
+		token, err := s.cfg.Tokens.Issue(auth.RoleAgent, existing.ID, "", s.cfg.AgentTokenTTL)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not issue token")
+			return
+		}
+		if err := s.cfg.Store.UpdateTokenHash(r.Context(), existing.ID, auth.HashSecret(token)); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not save device")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"device_id":   existing.ID,
+			"agent_token": token,
+		})
+	case errors.Is(err, store.ErrNotFound):
+		hash, err := auth.HashPassword(req.Password)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not save password")
+			return
+		}
+		id := auth.NewID()
+		token, err := s.cfg.Tokens.Issue(auth.RoleAgent, id, "", s.cfg.AgentTokenTTL)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not issue token")
+			return
+		}
+		err = s.cfg.Store.Create(r.Context(), store.Device{
+			ID:           id,
+			Role:         string(auth.RoleAgent),
+			Name:         name,
+			TokenHash:    auth.HashSecret(token),
+			PasswordHash: hash,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not save device")
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{
+			"device_id":   id,
+			"agent_token": token,
+		})
+	default:
+		writeError(w, http.StatusInternalServerError, "could not look up device")
+	}
 }
 
-func (s *Server) handlePairingCode(w http.ResponseWriter, r *http.Request) {
-	claims, err := s.authenticate(r, auth.RoleAgent)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
-	code, expires := s.cfg.Pairing.Issue(claims.Subject)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"code":       code,
-		"expires_at": expires.Unix(),
-		"expires_in": int(time.Until(expires).Seconds()),
-	})
-}
-
-func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.pairLim.Allow(s.clientIP(r)) || !s.globalLim.Allow("global") {
 		writeError(w, http.StatusTooManyRequests, "too many attempts")
 		return
 	}
 
 	var req struct {
-		Code       string `json:"code"`
+		Name       string `json:"name"`
+		Password   string `json:"password"`
 		DeviceName string `json:"device_name"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -158,20 +211,32 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	agentID, err := s.cfg.Pairing.Redeem(req.Code)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid or expired code")
+	name := normalizeName(req.Name)
+	key := "name:" + name
+	if s.nameLim.Blocked(key) {
+		writeError(w, http.StatusTooManyRequests, "too many wrong attempts, try again in a few minutes")
 		return
 	}
 
-	agent, err := s.cfg.Store.Get(r.Context(), agentID)
-	if err != nil || agent.Revoked {
-		writeError(w, http.StatusUnauthorized, "invalid or expired code")
+	agent, err := s.cfg.Store.GetAgentByName(r.Context(), name)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusInternalServerError, "could not look up device")
+		return
+	}
+
+	found := err == nil && !agent.Revoked
+	hash := s.dummyHash
+	if found {
+		hash = agent.PasswordHash
+	}
+	if !auth.CheckPassword(hash, req.Password) || !found {
+		s.nameLim.Record(key)
+		writeError(w, http.StatusUnauthorized, "wrong PC name or password")
 		return
 	}
 
 	phoneID := auth.NewID()
-	token, err := s.cfg.Tokens.Issue(auth.RolePhone, phoneID, agentID, s.cfg.PhoneTokenTTL)
+	token, err := s.cfg.Tokens.Issue(auth.RolePhone, phoneID, agent.ID, s.cfg.PhoneTokenTTL)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not issue token")
 		return
@@ -181,7 +246,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		ID:        phoneID,
 		Role:      string(auth.RolePhone),
 		Name:      nameOr(req.DeviceName, "phone"),
-		AgentID:   agentID,
+		AgentID:   agent.ID,
 		TokenHash: auth.HashSecret(token),
 	})
 	if err != nil {
@@ -192,7 +257,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]string{
 		"device_id":   phoneID,
 		"phone_token": token,
-		"agent_id":    agentID,
+		"agent_id":    agent.ID,
 	})
 }
 

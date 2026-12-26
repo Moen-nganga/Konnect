@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -25,6 +24,7 @@ import (
 	"github.com/Moen-nganga/konnect/internal/agent/capture"
 	"github.com/Moen-nganga/konnect/internal/agent/input"
 	"github.com/Moen-nganga/konnect/internal/agent/session"
+	"github.com/Moen-nganga/konnect/internal/auth"
 	"github.com/Moen-nganga/konnect/internal/server/signaling"
 	"github.com/Moen-nganga/konnect/internal/transport"
 )
@@ -38,20 +38,31 @@ const (
 	maxLogSize     = 1 << 20
 )
 
-var errUnauthorized = errors.New("unauthorized")
+var (
+	errUnauthorized = errors.New("unauthorized")
+	errNoPassword   = errors.New("no password is set for this PC: run the agent once in a terminal to choose one, or pass -password")
+)
+
+type permanentError struct{ err error }
+
+func (p permanentError) Error() string { return p.err.Error() }
+func (p permanentError) Unwrap() error { return p.err }
+
+func permanent(err error) error { return permanentError{err: err} }
 
 type options struct {
 	server          string
 	registrationKey string
 	name            string
+	password        string
 	credsPath       string
-	forcePair       bool
 	logFile         string
-	printCode       bool
 }
 
 type credentials struct {
 	Server     string `json:"server"`
+	Name       string `json:"name"`
+	Password   string `json:"password"`
 	DeviceID   string `json:"device_id"`
 	AgentToken string `json:"agent_token"`
 }
@@ -78,10 +89,6 @@ func run() error {
 	httpBase, wsBase, err := endpoints(opts.server)
 	if err != nil {
 		return err
-	}
-
-	if opts.printCode {
-		return printCode(opts, httpBase)
 	}
 
 	closeLog, err := setupLogging(opts.logFile)
@@ -118,41 +125,53 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if fresh || opts.forcePair {
-		a.announcePairing(ctx)
-	} else {
-		fmt.Fprintln(console, "Type \"pair\" and press Enter to get a new pairing code.")
+	if fresh {
+		fmt.Fprintf(console, "\nThis PC is ready.\nIn the Konnect app, sign in with the PC name \"%s\" and the password you chose.\n\n", opts.name)
 	}
-	go a.watchStdin(ctx)
+	log.Printf("signed in as %q, waiting for your phone", opts.name)
 
 	a.runControl(ctx)
 	return nil
 }
 
 func parseFlags() options {
-	hostname, _ := os.Hostname()
-	if hostname == "" {
-		hostname = "pc"
-	}
-
 	server := flag.String("server", envOr("KONNECT_SERVER", "localhost:8080"), "relay server address")
 	key := flag.String("registration-key", os.Getenv("KONNECT_REGISTRATION_KEY"), "registration key set on the relay server")
-	name := flag.String("name", hostname, "name shown for this PC")
+	name := flag.String("name", defaultName(), "name of this PC; you sign in from the phone with this name and your password")
+	password := flag.String("password", os.Getenv("KONNECT_PASSWORD"), "password for this PC (asked for on first run if left out)")
 	creds := flag.String("credentials", defaultCredsPath(), "where to store this PC's credentials")
-	pair := flag.Bool("pair", false, "show a new pairing code at startup")
 	logFile := flag.String("logfile", "", "write messages to this file instead of the console")
-	code := flag.Bool("code", false, "print a new pairing code and exit, without starting the agent")
 	flag.Parse()
 
 	return options{
 		server:          *server,
 		registrationKey: *key,
-		name:            *name,
+		name:            strings.ToLower(strings.TrimSpace(*name)),
+		password:        *password,
 		credsPath:       *creds,
-		forcePair:       *pair,
 		logFile:         *logFile,
-		printCode:       *code,
 	}
+}
+
+func defaultName() string {
+	hostname, _ := os.Hostname()
+	var sb strings.Builder
+	for _, r := range strings.ToLower(hostname) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			sb.WriteRune(r)
+		default:
+			sb.WriteRune('-')
+		}
+	}
+	name := strings.Trim(sb.String(), "-._")
+	if len(name) < 3 {
+		return "my-pc"
+	}
+	if len(name) > 32 {
+		name = strings.Trim(name[:32], "-._")
+	}
+	return name
 }
 
 func (a *agent) token() string {
@@ -162,13 +181,36 @@ func (a *agent) token() string {
 }
 
 func (a *agent) ensureCredentials(ctx context.Context) (bool, error) {
-	if creds, err := loadCredentials(a.opts.credsPath); err == nil && creds.Server == a.httpBase && creds.AgentToken != "" {
+	saved, _ := loadCredentials(a.opts.credsPath)
+	sameTarget := saved.Server == a.httpBase && saved.Name == a.opts.name
+
+	if sameTarget && saved.AgentToken != "" && saved.Password != "" {
 		a.mu.Lock()
-		a.creds = creds
+		a.creds = saved
 		a.mu.Unlock()
-		log.Printf("using saved credentials for device %s", creds.DeviceID)
+		log.Printf("using saved credentials for %q", saved.Name)
 		return false, nil
 	}
+
+	password := a.opts.password
+	if password == "" && sameTarget {
+		password = saved.Password
+	}
+	if password == "" {
+		entered, err := promptPassword(a.opts.name)
+		if err != nil {
+			return false, permanent(err)
+		}
+		password = entered
+	}
+	if err := auth.ValidatePassword(password); err != nil {
+		return false, permanent(err)
+	}
+
+	a.mu.Lock()
+	a.creds = credentials{Server: a.httpBase, Name: a.opts.name, Password: password}
+	a.mu.Unlock()
+
 	if err := a.register(ctx); err != nil {
 		return false, err
 	}
@@ -176,6 +218,10 @@ func (a *agent) ensureCredentials(ctx context.Context) (bool, error) {
 }
 
 func (a *agent) register(ctx context.Context) error {
+	a.mu.Lock()
+	name, password := a.creds.Name, a.creds.Password
+	a.mu.Unlock()
+
 	headers := map[string]string{}
 	if a.opts.registrationKey != "" {
 		headers["X-Registration-Key"] = a.opts.registrationKey
@@ -185,12 +231,18 @@ func (a *agent) register(ctx context.Context) error {
 		DeviceID   string `json:"device_id"`
 		AgentToken string `json:"agent_token"`
 	}
-	err := a.post(ctx, "/api/agent/register", map[string]string{"name": a.opts.name}, &out, headers)
-	if err != nil {
+	body := map[string]string{"name": name, "password": password}
+	if err := a.post(ctx, "/api/agent/register", body, &out, headers); err != nil {
 		return fmt.Errorf("could not register with the server: %w", err)
 	}
 
-	creds := credentials{Server: a.httpBase, DeviceID: out.DeviceID, AgentToken: out.AgentToken}
+	creds := credentials{
+		Server:     a.httpBase,
+		Name:       name,
+		Password:   password,
+		DeviceID:   out.DeviceID,
+		AgentToken: out.AgentToken,
+	}
 	if err := saveCredentials(a.opts.credsPath, creds); err != nil {
 		return fmt.Errorf("could not save credentials: %w", err)
 	}
@@ -198,49 +250,26 @@ func (a *agent) register(ctx context.Context) error {
 	a.mu.Lock()
 	a.creds = creds
 	a.mu.Unlock()
-	log.Printf("registered as device %s", creds.DeviceID)
+	log.Printf("registered as %q (device %s)", name, creds.DeviceID)
 	return nil
 }
 
-type pairingCode struct {
-	Code      string `json:"code"`
-	ExpiresIn int    `json:"expires_in"`
-}
-
-func (a *agent) requestPairingCode(ctx context.Context) (pairingCode, error) {
-	var out pairingCode
-	headers := map[string]string{"Authorization": "Bearer " + a.token()}
-	err := a.post(ctx, "/api/agent/pairing-code", nil, &out, headers)
-	return out, err
-}
-
-func (a *agent) announcePairing(ctx context.Context) {
-	code, err := a.requestPairingCode(ctx)
+func promptPassword(name string) (string, error) {
+	fmt.Printf("Choose a password for \"%s\" (%d to %d characters).\n", name, auth.MinPasswordLength, auth.MaxPasswordLength)
+	fmt.Print("Password: ")
+	first, err := readPassword()
 	if err != nil {
-		log.Printf("could not get a pairing code: %v", err)
-		return
+		return "", errNoPassword
 	}
-	printBanner(console, code)
-}
-
-func printBanner(w io.Writer, code pairingCode) {
-	minutes := (code.ExpiresIn + 59) / 60
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "==============================================")
-	fmt.Fprintf(w, "  Pairing code:  %s\n", code.Code)
-	fmt.Fprintf(w, "  Valid for about %d minute(s), works once.\n", minutes)
-	fmt.Fprintln(w, "  Enter it in the Konnect app on your phone.")
-	fmt.Fprintln(w, "==============================================")
-	fmt.Fprintln(w)
-}
-
-func (a *agent) watchStdin(ctx context.Context) {
-	scanner := bufio.NewScanner(os.Stdin)
-	for scanner.Scan() {
-		if strings.EqualFold(strings.TrimSpace(scanner.Text()), "pair") {
-			a.announcePairing(ctx)
-		}
+	fmt.Print("Repeat password: ")
+	second, err := readPassword()
+	if err != nil {
+		return "", errNoPassword
 	}
+	if first != second {
+		return "", errors.New("the two passwords did not match")
+	}
+	return first, nil
 }
 
 func (a *agent) runControl(ctx context.Context) {
@@ -255,8 +284,6 @@ func (a *agent) runControl(ctx context.Context) {
 			log.Printf("the server no longer recognises this PC, registering again")
 			if regErr := a.register(ctx); regErr != nil {
 				log.Printf("%v", regErr)
-			} else {
-				a.announcePairing(ctx)
 			}
 		} else {
 			log.Printf("control connection lost: %v", err)
@@ -489,32 +516,6 @@ func setupLogging(path string) (func(), error) {
 	return func() { f.Close() }, nil
 }
 
-func printCode(opts options, httpBase string) error {
-	creds, err := loadCredentials(opts.credsPath)
-	if err != nil || creds.AgentToken == "" || creds.Server != httpBase {
-		return errors.New("this PC is not registered with that server yet; start the agent once first")
-	}
-
-	a := &agent{
-		opts:     opts,
-		httpBase: httpBase,
-		http:     &http.Client{Timeout: 15 * time.Second},
-		creds:    creds,
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	code, err := a.requestPairingCode(ctx)
-	if err != nil {
-		if errors.Is(err, errUnauthorized) {
-			return errors.New("the server no longer knows this PC; the agent registers again on its own, so wait a moment and run this again")
-		}
-		return err
-	}
-	printBanner(os.Stdout, code)
-	return nil
-}
-
 func waitForCapturer(ctx context.Context) (*capture.Capturer, error) {
 	delay := time.Second
 	for {
@@ -540,7 +541,8 @@ func (a *agent) waitForCredentials(ctx context.Context) (bool, error) {
 		if err == nil {
 			return fresh, nil
 		}
-		if errors.Is(err, errUnauthorized) {
+		var perm permanentError
+		if errors.As(err, &perm) || errors.Is(err, errUnauthorized) {
 			return false, err
 		}
 		log.Printf("%v; trying again in %s", err, delay)

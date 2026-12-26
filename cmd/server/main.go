@@ -12,7 +12,6 @@ import (
 
 	"github.com/Moen-nganga/konnect/internal/auth"
 	"github.com/Moen-nganga/konnect/internal/server"
-	"github.com/Moen-nganga/konnect/internal/server/pairing"
 	"github.com/Moen-nganga/konnect/internal/server/signaling"
 	"github.com/Moen-nganga/konnect/internal/server/store"
 )
@@ -44,7 +43,6 @@ func run() error {
 		Store:           st,
 		Tokens:          tokens,
 		Hub:             signaling.NewHub(signaling.HubConfig{}),
-		Pairing:         pairing.NewService(pairing.DefaultTTL),
 		RegistrationKey: os.Getenv("KONNECT_REGISTRATION_KEY"),
 		TrustProxy:      os.Getenv("KONNECT_TRUST_PROXY") == "true",
 	})

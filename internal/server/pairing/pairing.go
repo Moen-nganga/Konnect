@@ -132,3 +132,31 @@ func (l *Limiter) Allow(key string) bool {
 	l.hits[key] = append(recent, now)
 	return true
 }
+
+func (l *Limiter) recentLocked(key string, now time.Time) []time.Time {
+	cutoff := now.Add(-l.window)
+	recent := l.hits[key][:0]
+	for _, t := range l.hits[key] {
+		if t.After(cutoff) {
+			recent = append(recent, t)
+		}
+	}
+	return recent
+}
+
+func (l *Limiter) Blocked(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	recent := l.recentLocked(key, time.Now())
+	l.hits[key] = recent
+	return len(recent) >= l.max
+}
+
+func (l *Limiter) Record(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	l.hits[key] = append(l.recentLocked(key, now), now)
+}

@@ -28,7 +28,8 @@ type ConnectScreen struct {
 	menu    *Menu
 
 	server     widget.Editor
-	code       widget.Editor
+	name       widget.Editor
+	password   widget.Editor
 	pairBtn    widget.Clickable
 	connectBtn widget.Clickable
 	forgetBtn  widget.Clickable
@@ -45,13 +46,16 @@ type ConnectScreen struct {
 func NewConnectScreen(win *app.Window, th *material.Theme, dataDir string) *ConnectScreen {
 	s := &ConnectScreen{win: win, th: th, dataDir: dataDir, menu: NewMenu(th)}
 	s.server.SingleLine = true
-	s.code.SingleLine = true
+	s.name.SingleLine = true
+	s.password.SingleLine = true
+	s.password.Mask = '\u2022'
 	s.scroll.Axis = layout.Vertical
 
 	if creds, err := client.LoadCredentials(dataDir); err == nil {
 		s.saved = creds
 		s.hasSaved = true
 		s.server.SetText(creds.Server)
+		s.name.SetText(creds.Name)
 	}
 	return s
 }
@@ -90,24 +94,25 @@ func (s *ConnectScreen) fail(msg string) {
 	})
 }
 
-func (s *ConnectScreen) pair() {
+func (s *ConnectScreen) signIn() {
 	server := strings.TrimSpace(s.server.Text())
-	code := strings.TrimSpace(s.code.Text())
-	if server == "" || code == "" {
-		s.SetStatus("Enter the server address and the pairing code.")
+	name := strings.TrimSpace(s.name.Text())
+	password := s.password.Text()
+	if server == "" || name == "" || password == "" {
+		s.SetStatus("Enter the server address, your PC name and your password.")
 		return
 	}
 
 	s.update(func() {
 		s.busy = true
-		s.status = "Pairing..."
+		s.status = "Signing in..."
 	})
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), connectLimit)
 		defer cancel()
 
-		creds, err := client.Pair(ctx, server, code, deviceName)
+		creds, err := client.Login(ctx, server, name, password, deviceName)
 		if err != nil {
 			s.fail(err.Error())
 			return
@@ -116,7 +121,7 @@ func (s *ConnectScreen) pair() {
 		s.update(func() {
 			s.saved = creds
 			s.hasSaved = true
-			s.status = "Paired. Connecting..."
+			s.status = "Signed in. Connecting..."
 		})
 		s.open(ctx, creds)
 	}()
@@ -144,7 +149,7 @@ func (s *ConnectScreen) open(ctx context.Context, creds client.Credentials) {
 			s.update(func() {
 				s.hasSaved = false
 				s.busy = false
-				s.status = "This phone is no longer paired. Enter a new pairing code."
+				s.status = "Your sign-in has expired. Enter your PC name and password again."
 			})
 			return
 		}
@@ -163,7 +168,7 @@ func (s *ConnectScreen) forget() {
 	_ = client.ClearCredentials(s.dataDir)
 	s.update(func() {
 		s.hasSaved = false
-		s.status = "Forgotten. Pair again with a new code."
+		s.status = "Forgotten. Sign in again with your PC name and password."
 	})
 }
 
@@ -173,15 +178,15 @@ func (s *ConnectScreen) Layout(gtx layout.Context) layout.Dimensions {
 		return dims
 	}
 
-	pairClicked := s.pairBtn.Clicked(gtx)
+	signInClicked := s.pairBtn.Clicked(gtx)
 	connectClicked := s.connectBtn.Clicked(gtx)
 	forgetClicked := s.forgetBtn.Clicked(gtx)
 
 	status, busy, hasSaved := s.snapshot()
 	if !busy && !s.menu.open {
 		switch {
-		case pairClicked:
-			s.pair()
+		case signInClicked:
+			s.signIn()
 		case connectClicked && hasSaved:
 			s.connectSaved()
 		case forgetClicked && hasSaved:
@@ -240,13 +245,19 @@ func (s *ConnectScreen) card(gtx layout.Context, hasSaved bool) layout.Dimension
 					return styledEditor(gtx, s.th, &s.server, "192.168.1.10:8080")
 				}),
 				gap(18),
-				layout.Rigid(caption(s.th, "PAIRING CODE")),
+				layout.Rigid(caption(s.th, "PC NAME")),
 				gap(8),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return styledEditor(gtx, s.th, &s.code, "K7MQ-X2PA")
+					return styledEditor(gtx, s.th, &s.name, "my-pc")
+				}),
+				gap(18),
+				layout.Rigid(caption(s.th, "PASSWORD")),
+				gap(8),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return styledEditor(gtx, s.th, &s.password, "Password")
 				}),
 				gap(22),
-				layout.Rigid(fill(primaryButton(s.th, &s.pairBtn, "Pair and connect").Layout)),
+				layout.Rigid(fill(primaryButton(s.th, &s.pairBtn, "Sign in").Layout)),
 			}
 			if hasSaved {
 				children = append(children,
