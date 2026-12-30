@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gioui.org/app"
+	"gioui.org/io/key"
 	"gioui.org/layout"
 	"gioui.org/unit"
 	"gioui.org/widget"
@@ -27,9 +28,9 @@ type ConnectScreen struct {
 	dataDir string
 	menu    *Menu
 
-	server     widget.Editor
 	name       widget.Editor
 	password   widget.Editor
+	showPass   widget.Bool
 	pairBtn    widget.Clickable
 	connectBtn widget.Clickable
 	forgetBtn  widget.Clickable
@@ -45,17 +46,20 @@ type ConnectScreen struct {
 
 func NewConnectScreen(win *app.Window, th *material.Theme, dataDir string) *ConnectScreen {
 	s := &ConnectScreen{win: win, th: th, dataDir: dataDir, menu: NewMenu(th)}
-	s.server.SingleLine = true
 	s.name.SingleLine = true
 	s.password.SingleLine = true
 	s.password.Mask = '\u2022'
+	s.password.InputHint = key.HintPassword
 	s.scroll.Axis = layout.Vertical
 
 	if creds, err := client.LoadCredentials(dataDir); err == nil {
-		s.saved = creds
-		s.hasSaved = true
-		s.server.SetText(creds.Server)
-		s.name.SetText(creds.Name)
+		if creds.Server == client.DefaultServer {
+			s.saved = creds
+			s.hasSaved = true
+			s.name.SetText(creds.Name)
+		} else {
+			_ = client.ClearCredentials(dataDir)
+		}
 	}
 	return s
 }
@@ -95,11 +99,10 @@ func (s *ConnectScreen) fail(msg string) {
 }
 
 func (s *ConnectScreen) signIn() {
-	server := strings.TrimSpace(s.server.Text())
 	name := strings.TrimSpace(s.name.Text())
 	password := s.password.Text()
-	if server == "" || name == "" || password == "" {
-		s.SetStatus("Enter the server address, your PC name and your password.")
+	if name == "" || password == "" {
+		s.SetStatus("Enter your PC name and your password.")
 		return
 	}
 
@@ -112,7 +115,7 @@ func (s *ConnectScreen) signIn() {
 		ctx, cancel := context.WithTimeout(context.Background(), connectLimit)
 		defer cancel()
 
-		creds, err := client.Login(ctx, server, name, password, deviceName)
+		creds, err := client.Login(ctx, client.DefaultServer, name, password, deviceName)
 		if err != nil {
 			s.fail(err.Error())
 			return
@@ -182,6 +185,12 @@ func (s *ConnectScreen) Layout(gtx layout.Context) layout.Dimensions {
 	connectClicked := s.connectBtn.Clicked(gtx)
 	forgetClicked := s.forgetBtn.Clicked(gtx)
 
+	if s.showPass.Value {
+		s.password.Mask = 0
+	} else {
+		s.password.Mask = '\u2022'
+	}
+
 	status, busy, hasSaved := s.snapshot()
 	if !busy && !s.menu.open {
 		switch {
@@ -239,12 +248,6 @@ func (s *ConnectScreen) card(gtx layout.Context, hasSaved bool) layout.Dimension
 		gtx.Constraints.Min.X = gtx.Constraints.Max.X
 		return layout.UniformInset(unit.Dp(20)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			children := []layout.FlexChild{
-				layout.Rigid(caption(s.th, "SERVER ADDRESS")),
-				gap(8),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return styledEditor(gtx, s.th, &s.server, "192.168.1.10:8080")
-				}),
-				gap(18),
 				layout.Rigid(caption(s.th, "PC NAME")),
 				gap(8),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -256,7 +259,9 @@ func (s *ConnectScreen) card(gtx layout.Context, hasSaved bool) layout.Dimension
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return styledEditor(gtx, s.th, &s.password, "Password")
 				}),
-				gap(22),
+				gap(10),
+				layout.Rigid(material.CheckBox(s.th, &s.showPass, "Show password").Layout),
+				gap(16),
 				layout.Rigid(fill(primaryButton(s.th, &s.pairBtn, "Sign in").Layout)),
 			}
 			if hasSaved {

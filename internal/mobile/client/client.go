@@ -31,6 +31,8 @@ const (
 	noticeBuffer      = 4
 )
 
+const DefaultServer = "https://konnect-wpo8.onrender.com"
+
 var (
 	ErrUnauthorized = errors.New("this phone is no longer paired")
 	ErrOffline      = errors.New("your PC is offline")

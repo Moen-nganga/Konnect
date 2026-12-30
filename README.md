@@ -51,7 +51,7 @@ The first time, it asks you to choose a password for the PC (at least 8 characte
 
 **3. Open the phone app**
 
-Install the app on your phone (see [Building the phone app](#building-the-phone-app)). In it, enter your PC's Wi-Fi address and port, for example `192.168.1.10:8080` (run `ipconfig` to find the address), then the PC name and the password, and tap **Sign in**.
+Install the app on your phone (see [Building the phone app](#building-the-phone-app)). In it, enter the PC name and the password, and tap **Sign in**. The app connects to the relay address built into `DefaultServer` in `internal/mobile/client/client.go`, so change that line to your own server address before you build the app.
 
 You can also try the app on your PC without a phone: `go run ./cmd/mobile`.
 
