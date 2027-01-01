@@ -24,7 +24,7 @@ func main() {
 
 func run() error {
 	addr := env("KONNECT_ADDR", ":8080")
-	dbPath := env("KONNECT_DB", "konnect.db")
+	dbTarget := env("KONNECT_DATABASE_URL", env("KONNECT_DB", "konnect.db"))
 	certFile := os.Getenv("KONNECT_TLS_CERT")
 	keyFile := os.Getenv("KONNECT_TLS_KEY")
 
@@ -33,11 +33,17 @@ func run() error {
 		return err
 	}
 
-	st, err := store.Open(dbPath)
+	st, err := store.Open(dbTarget)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
+
+	if store.IsPostgresURL(dbTarget) {
+		log.Print("using postgres database")
+	} else {
+		log.Print("using sqlite database")
+	}
 
 	srv, err := server.New(server.Config{
 		Store:           st,

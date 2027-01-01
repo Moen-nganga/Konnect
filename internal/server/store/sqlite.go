@@ -28,21 +28,29 @@ CREATE INDEX IF NOT EXISTS idx_devices_agent ON devices(agent_id);
 `
 
 type Device struct {
-	ID        string
-	Role      string
-	Name      string
-	AgentID   string
-	TokenHash string
+	ID           string
+	Role         string
+	Name         string
+	AgentID      string
+	TokenHash    string
 	PasswordHash string
-	CreatedAt time.Time
-	Revoked   bool
+	CreatedAt    time.Time
+	Revoked      bool
 }
 
 type Store struct {
-	db *sql.DB
+	db       *sql.DB
+	postgres bool
 }
 
-func Open(path string) (*Store, error) {
+func Open(target string) (*Store, error) {
+	if IsPostgresURL(target) {
+		return openPostgres(target)
+	}
+	return openSQLite(target)
+}
+
+func openSQLite(path string) (*Store, error) {
 	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -73,8 +81,8 @@ func (s *Store) Create(ctx context.Context, d Device) error {
 		d.CreatedAt = time.Now()
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO devices (id, role, name, agent_id, token_hash, password_hash, created_at, revoked)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+		s.bind(`INSERT INTO devices (id, role, name, agent_id, token_hash, password_hash, created_at, revoked)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0)`),
 		d.ID, d.Role, d.Name, d.AgentID, d.TokenHash, d.PasswordHash, d.CreatedAt.Unix(),
 	)
 	return err
@@ -102,17 +110,17 @@ func scanDevice(row *sql.Row) (Device, error) {
 
 func (s *Store) Get(ctx context.Context, id string) (Device, error) {
 	return scanDevice(s.db.QueryRowContext(ctx,
-		`SELECT `+deviceColumns+` FROM devices WHERE id = ?`, id))
+		s.bind(`SELECT `+deviceColumns+` FROM devices WHERE id = ?`), id))
 }
 
 func (s *Store) GetAgentByName(ctx context.Context, name string) (Device, error) {
 	return scanDevice(s.db.QueryRowContext(ctx,
-		`SELECT `+deviceColumns+` FROM devices WHERE role = 'agent' AND name = ?
-		 ORDER BY created_at DESC LIMIT 1`, name))
+		s.bind(`SELECT `+deviceColumns+` FROM devices WHERE role = 'agent' AND name = ?
+		 ORDER BY created_at DESC LIMIT 1`), name))
 }
 
 func (s *Store) UpdateTokenHash(ctx context.Context, id, tokenHash string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE devices SET token_hash = ? WHERE id = ?`, tokenHash, id)
+	res, err := s.db.ExecContext(ctx, s.bind(`UPDATE devices SET token_hash = ? WHERE id = ?`), tokenHash, id)
 	if err != nil {
 		return err
 	}
@@ -128,7 +136,7 @@ func (s *Store) UpdateTokenHash(ctx context.Context, id, tokenHash string) error
 
 func (s *Store) Revoke(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE devices SET revoked = 1 WHERE id = ? OR agent_id = ?`, id, id)
+		s.bind(`UPDATE devices SET revoked = 1 WHERE id = ? OR agent_id = ?`), id, id)
 	if err != nil {
 		return err
 	}
