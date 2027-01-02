@@ -60,6 +60,7 @@ type options struct {
 	credsPath       string
 	logFile         string
 	nameSet         bool
+	registerOnly    bool
 }
 
 type credentials struct {
@@ -137,6 +138,12 @@ func run() error {
 	if fresh {
 		fmt.Fprintf(console, "\nThis PC is ready.\nIn the Konnect app, sign in with the PC name \"%s\" and the password you chose.\n\n", opts.name)
 	}
+	if opts.registerOnly {
+		if !fresh {
+			fmt.Fprintf(console, "\nThis PC is already registered as \"%s\".\n\n", opts.name)
+		}
+		return nil
+	}
 	log.Printf("signed in as %q, waiting for your phone", opts.name)
 
 	a.runControl(ctx)
@@ -150,6 +157,7 @@ func parseFlags() options {
 	password := flag.String("password", os.Getenv("KONNECT_PASSWORD"), "password for this PC (asked for on first run if left out)")
 	creds := flag.String("credentials", defaultCredsPath(), "where to store this PC's credentials")
 	logFile := flag.String("logfile", "", "write messages to this file instead of the console")
+	registerOnly := flag.Bool("register-only", false, "register this PC with the server, then exit")
 	flag.Parse()
 
 	nameSet := false
@@ -167,6 +175,7 @@ func parseFlags() options {
 		password:        *password,
 		credsPath:       *creds,
 		logFile:         *logFile,
+		registerOnly:    *registerOnly,
 	}
 }
 
