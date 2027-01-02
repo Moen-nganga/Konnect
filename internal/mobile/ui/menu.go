@@ -2,6 +2,7 @@ package ui
 
 import (
 	"image"
+	"strings"
 
 	"gioui.org/io/key"
 	"gioui.org/layout"
@@ -19,6 +20,7 @@ const (
 	pageNone legalPage = iota
 	pagePrivacy
 	pageTerms
+	pageServer
 )
 
 type Menu struct {
@@ -31,12 +33,29 @@ type Menu struct {
 	terms   widget.Clickable
 	back    widget.Clickable
 	list    widget.List
+
+	serverItem widget.Clickable
+	server     widget.Editor
+	saveBtn    widget.Clickable
+	resetBtn   widget.Clickable
+	serverList widget.List
+	serverNote string
+	get        func() string
+	apply      func(string) (string, error)
 }
 
 func NewMenu(th *material.Theme) *Menu {
 	m := &Menu{th: th}
 	m.list.Axis = layout.Vertical
+	m.serverList.Axis = layout.Vertical
+	m.server.SingleLine = true
+	m.server.InputHint = key.HintURL
 	return m
+}
+
+func (m *Menu) SetServerHandlers(get func() string, apply func(string) (string, error)) {
+	m.get = get
+	m.apply = apply
 }
 
 func (m *Menu) handleBack(gtx layout.Context) {
@@ -92,6 +111,10 @@ func (m *Menu) LayoutDrawer(gtx layout.Context) {
 		gtx.Execute(op.InvalidateCmd{})
 		return
 	}
+	if m.serverItem.Clicked(gtx) {
+		m.showServer(gtx)
+		return
+	}
 	if m.privacy.Clicked(gtx) {
 		m.show(gtx, pagePrivacy)
 		return
@@ -137,6 +160,8 @@ func (m *Menu) drawerContent(gtx layout.Context) layout.Dimensions {
 		layout.Rigid(title.Layout),
 		layout.Rigid(subtitle.Layout),
 		gap(28),
+		layout.Rigid(m.item(&m.serverItem, "Server")),
+		layout.Rigid(m.divider),
 		layout.Rigid(m.item(&m.privacy, "Privacy Policy")),
 		layout.Rigid(m.divider),
 		layout.Rigid(m.item(&m.terms, "Terms of Use")),
@@ -160,6 +185,16 @@ func (m *Menu) divider(gtx layout.Context) layout.Dimensions {
 	return layout.Dimensions{Size: size}
 }
 
+func (m *Menu) showServer(gtx layout.Context) {
+	m.page = pageServer
+	m.open = false
+	m.serverNote = ""
+	if m.get != nil {
+		m.server.SetText(m.get())
+	}
+	gtx.Execute(op.InvalidateCmd{})
+}
+
 func (m *Menu) LayoutPage(gtx layout.Context) (layout.Dimensions, bool) {
 	if m.page == pageNone {
 		return layout.Dimensions{}, false
@@ -170,13 +205,18 @@ func (m *Menu) LayoutPage(gtx layout.Context) (layout.Dimensions, bool) {
 		return layout.Dimensions{}, false
 	}
 
-	doc := privacyDocument
-	if m.page == pageTerms {
-		doc = termsDocument
+	title := "Server"
+	body := m.serverBody
+	if m.page != pageServer {
+		doc := privacyDocument
+		if m.page == pageTerms {
+			doc = termsDocument
+		}
+		title = doc.Title
+		body = func(gtx layout.Context) layout.Dimensions {
+			return m.documentBody(gtx, doc)
+		}
 	}
-
-	updated := material.Caption(m.th, doc.Updated)
-	updated.Color = colorMuted
 
 	layout.UniformInset(unit.Dp(16)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -184,20 +224,75 @@ func (m *Menu) LayoutPage(gtx layout.Context) (layout.Dimensions, bool) {
 				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(secondaryButton(m.th, &m.back, "Back").Layout),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(14)}.Layout),
-					layout.Flexed(1, material.H6(m.th, doc.Title).Layout),
+					layout.Flexed(1, material.H6(m.th, title).Layout),
 				)
 			}),
-			gap(10),
-			layout.Rigid(updated.Layout),
-			gap(10),
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				return material.List(m.th, &m.list).Layout(gtx, len(doc.Sections), func(gtx layout.Context, i int) layout.Dimensions {
-					return m.sectionView(gtx, doc.Sections[i])
-				})
-			}),
+			gap(12),
+			layout.Flexed(1, body),
 		)
 	})
 	return layout.Dimensions{Size: gtx.Constraints.Max}, true
+}
+
+func (m *Menu) documentBody(gtx layout.Context, doc document) layout.Dimensions {
+	updated := material.Caption(m.th, doc.Updated)
+	updated.Color = colorMuted
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(updated.Layout),
+		gap(10),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return material.List(m.th, &m.list).Layout(gtx, len(doc.Sections), func(gtx layout.Context, i int) layout.Dimensions {
+				return m.sectionView(gtx, doc.Sections[i])
+			})
+		}),
+	)
+}
+
+func (m *Menu) applyServer(input string) {
+	if m.apply == nil {
+		return
+	}
+	effective, err := m.apply(input)
+	if err != nil {
+		m.serverNote = err.Error()
+		return
+	}
+	m.server.SetText(effective)
+	m.serverNote = "Saved. Sign in again to use this server."
+}
+
+func (m *Menu) serverBody(gtx layout.Context) layout.Dimensions {
+	if m.saveBtn.Clicked(gtx) {
+		m.applyServer(strings.TrimSpace(m.server.Text()))
+	}
+	if m.resetBtn.Clicked(gtx) {
+		m.applyServer("")
+	}
+
+	intro := material.Body2(m.th, "Konnect connects to this relay server. Change it only if you run your own server, for example on your home network or in the cloud. Changing it signs you out of the saved PC.")
+	intro.Color = colorMuted
+	note := material.Body2(m.th, m.serverNote)
+
+	return material.List(m.th, &m.serverList).Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(intro.Layout),
+			gap(16),
+			layout.Rigid(caption(m.th, "SERVER ADDRESS")),
+			gap(8),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return styledEditor(gtx, m.th, &m.server, "https://your-server.example.com")
+			}),
+			gap(16),
+			layout.Rigid(fill(primaryButton(m.th, &m.saveBtn, "Save").Layout)),
+			gap(10),
+			layout.Rigid(fill(secondaryButton(m.th, &m.resetBtn, "Reset to default").Layout)),
+			gap(16),
+			layout.Rigid(note.Layout),
+			gap(16),
+			layout.Rigid(caption(m.th, "Examples: https://my-server.onrender.com or 192.168.1.10:8080")),
+		)
+	})
 }
 
 func (m *Menu) sectionView(gtx layout.Context, s section) layout.Dimensions {

@@ -36,6 +36,7 @@ type ConnectScreen struct {
 	forgetBtn  widget.Clickable
 	scroll     widget.List
 
+	server   string
 	mu       sync.Mutex
 	status   string
 	busy     bool
@@ -45,7 +46,8 @@ type ConnectScreen struct {
 }
 
 func NewConnectScreen(win *app.Window, th *material.Theme, dataDir string) *ConnectScreen {
-	s := &ConnectScreen{win: win, th: th, dataDir: dataDir, menu: NewMenu(th)}
+	s := &ConnectScreen{win: win, th: th, dataDir: dataDir, menu: NewMenu(th), server: client.LoadServer(dataDir)}
+	s.menu.SetServerHandlers(s.currentServer, s.applyServer)
 	s.name.SingleLine = true
 	s.password.SingleLine = true
 	s.password.Mask = '\u2022'
@@ -53,7 +55,7 @@ func NewConnectScreen(win *app.Window, th *material.Theme, dataDir string) *Conn
 	s.scroll.Axis = layout.Vertical
 
 	if creds, err := client.LoadCredentials(dataDir); err == nil {
-		if creds.Server == client.DefaultServer {
+		if creds.Server == s.server {
 			s.saved = creds
 			s.hasSaved = true
 			s.name.SetText(creds.Name)
@@ -106,6 +108,8 @@ func (s *ConnectScreen) signIn() {
 		return
 	}
 
+	server := s.server
+
 	s.update(func() {
 		s.busy = true
 		s.status = "Signing in..."
@@ -115,7 +119,7 @@ func (s *ConnectScreen) signIn() {
 		ctx, cancel := context.WithTimeout(context.Background(), connectLimit)
 		defer cancel()
 
-		creds, err := client.Login(ctx, client.DefaultServer, name, password, deviceName)
+		creds, err := client.Login(ctx, server, name, password, deviceName)
 		if err != nil {
 			s.fail(err.Error())
 			return
@@ -231,7 +235,9 @@ func (s *ConnectScreen) content(gtx layout.Context, status string, hasSaved bool
 		gap(12),
 		layout.Rigid(title.Layout),
 		layout.Rigid(subtitle.Layout),
-		gap(28),
+		gap(6),
+		layout.Rigid(caption(s.th, "Server: "+s.server)),
+		gap(22),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return s.card(gtx, hasSaved)
 		}),
@@ -275,4 +281,36 @@ func (s *ConnectScreen) card(gtx layout.Context, hasSaved bool) layout.Dimension
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 		})
 	})
+}
+
+func (s *ConnectScreen) currentServer() string {
+	return s.server
+}
+
+func (s *ConnectScreen) applyServer(input string) (string, error) {
+	input = strings.TrimRight(strings.TrimSpace(input), "/")
+
+	if input == "" || input == client.DefaultServer {
+		input = client.DefaultServer
+		if err := client.ClearServer(s.dataDir); err != nil {
+			return "", err
+		}
+	} else {
+		if err := client.ValidateServer(input); err != nil {
+			return "", err
+		}
+		if err := client.SaveServer(s.dataDir, input); err != nil {
+			return "", err
+		}
+	}
+
+	if input != s.server {
+		s.server = input
+		_ = client.ClearCredentials(s.dataDir)
+		s.update(func() {
+			s.hasSaved = false
+			s.status = ""
+		})
+	}
+	return input, nil
 }

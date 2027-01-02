@@ -32,6 +32,8 @@ import (
 const (
 	dialTimeout    = 10 * time.Second
 	controlReadMax = 60 * time.Second
+	controlPing    = 20 * time.Second
+	controlWrite   = 10 * time.Second
 	minBackoff     = time.Second
 	maxBackoff     = 30 * time.Second
 	stableAfter    = 30 * time.Second
@@ -57,6 +59,7 @@ type options struct {
 	password        string
 	credsPath       string
 	logFile         string
+	nameSet         bool
 }
 
 type credentials struct {
@@ -89,6 +92,12 @@ func run() error {
 	httpBase, wsBase, err := endpoints(opts.server)
 	if err != nil {
 		return err
+	}
+
+	if !opts.nameSet {
+		if saved, err := loadCredentials(opts.credsPath); err == nil && saved.Name != "" && saved.Server == httpBase {
+			opts.name = saved.Name
+		}
 	}
 
 	closeLog, err := setupLogging(opts.logFile)
@@ -143,7 +152,15 @@ func parseFlags() options {
 	logFile := flag.String("logfile", "", "write messages to this file instead of the console")
 	flag.Parse()
 
+	nameSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "name" {
+			nameSet = true
+		}
+	})
+
 	return options{
+		nameSet:         nameSet,
 		server:          *server,
 		registrationKey: *key,
 		name:            strings.ToLower(strings.TrimSpace(*name)),
@@ -330,6 +347,27 @@ func (a *agent) controlOnce(ctx context.Context) (time.Duration, error) {
 		_ = ws.SetReadDeadline(time.Now().Add(controlReadMax))
 		return defaultPing(data)
 	})
+
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(controlReadMax))
+	})
+	go func() {
+		ticker := time.NewTicker(controlPing)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopWatch:
+				return
+			case <-ticker.C:
+				if err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(controlWrite)); err != nil {
+					ws.Close()
+					return
+				}
+			}
+		}
+	}()
 
 	log.Printf("connected to relay, waiting for your phone")
 	start := time.Now()

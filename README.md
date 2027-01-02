@@ -51,7 +51,7 @@ The first time, it asks you to choose a password for the PC (at least 8 characte
 
 **3. Open the phone app**
 
-Install the app on your phone (see [Building the phone app](#building-the-phone-app)). In it, enter the PC name and the password, and tap **Sign in**. The app connects to the relay address built into `DefaultServer` in `internal/mobile/client/client.go`, so change that line to your own server address before you build the app.
+Install the app on your phone (see [Building the phone app](#building-the-phone-app)). In it, enter the PC name and the password, and tap **Sign in**. By default the app connects to the address in `DefaultServer` in `internal/mobile/client/client.go`. To use a different server, including one on your home network such as `192.168.1.10:8080`, open the menu (three lines, top left), choose **Server**, enter the address and tap **Save**. No rebuild is needed.
 
 You can also try the app on your PC without a phone: `go run ./cmd/mobile`.
 
@@ -98,7 +98,7 @@ To control your PC when the phone is on another network, put the relay on a mach
 
 5. Open `https://your-service.onrender.com/healthz`. You should see `{"status":"ok"}`.
 
-> **Free tier note:** Render's free tier wipes the server's files on every restart, so the server forgets which devices exist. The agent notices and registers again by itself, using the password it saved on your PC, so you only need to sign in on the phone again with the same PC name and password. A paid instance with a disk, or a small VPS, keeps everything across restarts.
+> **Free tier note:** Render's free tier wipes the server's files on every restart, so the server forgets which devices exist. The agent notices and registers again by itself, using the password it saved on your PC, so you only need to sign in on the phone again with the same PC name and password. A paid instance with a disk, or a small VPS, keeps everything across restarts. To avoid that, set `KONNECT_DATABASE_URL` to a hosted Postgres database such as Neon.
 
 ### Option B: Your own VPS
 
@@ -117,6 +117,7 @@ Copy `konnect-server` to the server and run it with the environment variables be
 | `KONNECT_SECRET` | Yes | none | Signing key for tokens, at least 32 characters. Changing it signs out every device. |
 | `KONNECT_ADDR` | No | `:8080` | Address to listen on |
 | `KONNECT_DB` | No | `konnect.db` | Path to the SQLite database |
+| `KONNECT_DATABASE_URL` | No | none | Postgres connection string, for example from Neon. If set, it is used instead of `KONNECT_DB`, and registered PCs survive restarts. |
 | `KONNECT_REGISTRATION_KEY` | No | none | If set, agents must supply it to register |
 | `KONNECT_TRUST_PROXY` | No | `false` | Set to `true` behind a reverse proxy so rate limits see real client addresses |
 | `KONNECT_TLS_CERT`, `KONNECT_TLS_KEY` | No | none | Certificate and key files for direct HTTPS |

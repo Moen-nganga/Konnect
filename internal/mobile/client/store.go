@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const credentialsFile = "credentials.json"
@@ -52,4 +53,38 @@ func ClearCredentials(dir string) error {
 		return err
 	}
 	return nil
+}
+
+const serverFile = "server.txt"
+
+func LoadServer(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, serverFile))
+	if err != nil {
+		return DefaultServer
+	}
+	server := strings.TrimSpace(string(data))
+	if server == "" {
+		return DefaultServer
+	}
+	return server
+}
+
+func SaveServer(dir, server string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, serverFile), []byte(server), 0o600)
+}
+
+func ClearServer(dir string) error {
+	err := os.Remove(filepath.Join(dir, serverFile))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func ValidateServer(server string) error {
+	_, _, err := endpoints(server)
+	return err
 }
